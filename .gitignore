@@ -1,0 +1,7 @@
+# directories
+AGENTS/
+.vscode/
+
+# files
+*:Zone.Identifier
+.env
