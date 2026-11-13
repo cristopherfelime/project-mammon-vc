@@ -238,7 +238,33 @@ def schedule(deps: Deps) -> Any:
 
 
 DISCORD_READY_WAIT_S = 120.0
+DISCORD_POLL_S = 0.05
 DISCORD_RETRY_S = 60.0
+
+
+async def wait_for_discord(
+    bot: MammonBot,
+    connection: asyncio.Task[None] | None = None,
+    timeout_s: float | None = None,
+) -> None:
+    """Wait up to `timeout_s` for Discord to be ready, without racing `Client.login()`."""
+    limit = DISCORD_READY_WAIT_S if timeout_s is None else timeout_s
+
+    async def _until_ready() -> None:
+        while True:
+            if connection is not None and connection.done():
+                return
+            try:
+                await bot.wait_until_ready()
+                return
+            except RuntimeError:
+                # discord.py leaves Client._ready uninitialized until Client.login() runs.
+                if connection is not None and connection.done():
+                    return
+                await asyncio.sleep(DISCORD_POLL_S)
+
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(_until_ready(), limit)
 
 
 async def keep_discord_connected(bot: MammonBot, token: str) -> None:
@@ -277,8 +303,7 @@ async def run(settings: Settings) -> int:
                 keep_discord_connected(app.bot, token.get_secret_value())
             )
             # Recovery and catch-up post messages: wait for Discord, but not for ever.
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(app.bot.wait_until_ready(), DISCORD_READY_WAIT_S)
+            await wait_for_discord(app.bot, connection, DISCORD_READY_WAIT_S)
         else:
             log.warning("Discord is not configured: messages are only logged (stage DEV)")
         await guarded(deps, "recovery", recover)

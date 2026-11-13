@@ -191,3 +191,150 @@ def test_the_approval_token_is_blanked_from_logs() -> None:
     RedactTokens().filter(record)
     assert "tok_ABCdef123456" not in record.getMessage()
     assert "mammon:approve:20261203-7c1e:[token]" in record.getMessage()
+
+
+PRE_LOGIN_ERROR = (
+    "Client has not been properly initialised. "
+    "Please use the login method or asynchronous context manager before calling this method"
+)
+
+
+class _PreLoginBot:
+    """Mimics discord.py's wait_until_ready() raising RuntimeError before login() initializes it."""
+
+    def __init__(self, *, ready_after_s: float | None = 0.03) -> None:
+        import asyncio
+
+        self.ready_after_s = ready_after_s
+        self.ready = asyncio.Event()
+        self.closed_event = asyncio.Event()
+        self.wait_calls = 0
+
+    async def start(self, token: str) -> None:
+        import asyncio
+
+        if self.ready_after_s is not None:
+            await asyncio.sleep(self.ready_after_s)
+            self.ready.set()
+        await self.closed_event.wait()
+
+    async def wait_until_ready(self) -> None:
+        self.wait_calls += 1
+        if not self.ready.is_set():
+            raise RuntimeError(PRE_LOGIN_ERROR)
+        await self.ready.wait()
+
+    def is_closed(self) -> bool:
+        return self.closed_event.is_set()
+
+    async def close(self) -> None:
+        self.closed_event.set()
+
+
+async def test_wait_for_discord_retries_pre_login_runtime_error_and_exits_on_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from typing import cast
+
+    import mammon.app as app_mod
+    from mammon.adapters.discord_bot.client import MammonBot
+    from mammon.app import wait_for_discord
+
+    monkeypatch.setattr(app_mod, "DISCORD_POLL_S", 0.01)
+
+    bot = _PreLoginBot(ready_after_s=None)
+    calls = 0
+
+    async def flaky_wait() -> None:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise RuntimeError(PRE_LOGIN_ERROR)
+
+    monkeypatch.setattr(bot, "wait_until_ready", flaky_wait)
+    await wait_for_discord(cast(MammonBot, bot), timeout_s=1.0)
+    assert calls == 3
+
+    # If the connection task ends early (e.g. LoginFailure), stop waiting immediately.
+    never_bot = _PreLoginBot(ready_after_s=None)
+    finished: asyncio.Task[None] = asyncio.create_task(asyncio.sleep(0))
+    await finished
+    await wait_for_discord(cast(MammonBot, never_bot), finished, timeout_s=5.0)
+    assert never_bot.wait_calls == 0
+
+
+async def _run_app_until_catch_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    ready_after_s: float | None,
+    ready_wait_s: float = 2.0,
+) -> _PreLoginBot:
+    import asyncio
+    from contextlib import suppress
+    from typing import cast
+
+    import mammon.app as app_mod
+    from mammon.adapters.discord_bot.client import MammonBot
+    from mammon.app import App, run
+    from mammon.workflows.interactions import Interactions
+
+    settings = make_settings(
+        Stage.DEV,
+        db_path=tmp_path / "data" / "m.sqlite3",
+        **DISCORD_VALUES,
+    )
+    app = build_app(settings, use_discord=False)
+    bot = _PreLoginBot(ready_after_s=ready_after_s)
+    wrapped = App(
+        deps=app.deps,
+        interactions=Interactions(),
+        bot=cast(MammonBot, bot),
+        repo=app.repo,
+    )
+    wrapped.interactions.deps = app.deps
+
+    catch_up_done = asyncio.Event()
+
+    async def fake_recover(deps: Deps) -> str:
+        return "OK"
+
+    async def fake_catch_up(deps: Deps) -> str:
+        catch_up_done.set()
+        return "OK"
+
+    monkeypatch.setattr(app_mod, "DISCORD_POLL_S", 0.01)
+    monkeypatch.setattr(app_mod, "DISCORD_READY_WAIT_S", ready_wait_s)
+    monkeypatch.setattr(app_mod, "build_app", lambda _settings: wrapped)
+    monkeypatch.setattr(app_mod, "recover", fake_recover)
+    monkeypatch.setattr(app_mod, "catch_up", fake_catch_up)
+
+    task = asyncio.create_task(run(settings))
+    try:
+        await asyncio.wait_for(catch_up_done.wait(), timeout=2.0)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+    return bot
+
+
+async def test_app_run_handles_pre_login_wait_until_ready_runtime_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot = await _run_app_until_catch_up(tmp_path, monkeypatch, ready_after_s=0.03)
+    assert bot.ready.is_set()
+    assert bot.wait_calls >= 2
+    assert bot.is_closed()
+
+
+async def test_app_run_respects_discord_ready_wait_s_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot = await _run_app_until_catch_up(
+        tmp_path, monkeypatch, ready_after_s=None, ready_wait_s=0.05
+    )
+    assert not bot.ready.is_set()
+    assert bot.wait_calls >= 2
+    assert bot.is_closed()
