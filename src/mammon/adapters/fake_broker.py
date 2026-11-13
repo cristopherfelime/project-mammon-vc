@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
 from typing import Final
 from zoneinfo import ZoneInfo
@@ -125,6 +125,7 @@ class FakeBroker:
     quotes_by_code: dict[str, FakeQuote] = field(default_factory=_default_quotes)
     market: str = "AFTERNOON"
     quote_age_s: int = 2
+    server_clock_offset_s: int = 0  # the broker's clock minus ours (gate G3's skew)
     day_overrides: dict[date, TradingDayKind] = field(default_factory=dict)
     # Trouble on demand
     online: bool = True
@@ -132,6 +133,11 @@ class FakeBroker:
     quotes_lost: bool = False
     blank_field: str | None = None  # a fund field answered as missing: SchemaDrift
     refuse_next_order: str | None = None  # the broker's message for the next API order
+    refuse_leg: int | None = None  # refuse the Nth API order (1-based) with refuse_message
+    refuse_message: str = "Fractional quantity not supported"
+    lose_leg: int | None = None  # the Nth API order's answer is lost: state unknown
+    api_orders_fill: bool = True  # False: API orders stay SUBMITTED and never fill
+    fees_ready: bool = True  # False: order_fee_query has nothing yet
     fee_extra_usd: Decimal = ZERO  # charged on top of the model, to simulate fee drift
     # What happened
     orders: list[tuple[date, BrokerOrder]] = field(default_factory=list)
@@ -140,6 +146,7 @@ class FakeBroker:
     unlocked: bool = False
     _next_id: int = field(default=1, init=False, repr=False)
     _sent: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False)
+    _api_orders: int = field(default=0, init=False, repr=False)
     _calendar: UsCalendar | None = field(default=None, init=False, repr=False)
 
     @property
@@ -187,7 +194,11 @@ class FakeBroker:
             trade_logged_in=self.online and self.logged_in,
             program_status="READY" if self.online else "UNREACHABLE",
             opend_version="FAKE",
-            server_time_utc=self.now_utc() if self.online else None,
+            server_time_utc=(
+                self.now_utc() + timedelta(seconds=self.server_clock_offset_s)
+                if self.online
+                else None
+            ),
             us_market_state=self.market if self.online else None,
         )
 
@@ -306,6 +317,8 @@ class FakeBroker:
         self, account: AccountRef, order_ids: Sequence[str]
     ) -> Mapping[str, FeeBreakdown]:
         self._checked(account)
+        if not self.fees_ready:
+            return {}
         return {oid: self.fees[oid] for oid in dict.fromkeys(order_ids) if oid in self.fees}
 
     def cash_flows(self, account: AccountRef, clearing_day: date) -> Sequence[CashFlow]:
@@ -350,18 +363,68 @@ class FakeBroker:
         if key in self._sent:
             raise ContractViolation(f"{leg.code} of cycle {leg.cycle_id} was already sent")
         self._sent.add(key)
+        self._api_orders += 1
+        if self.refuse_leg == self._api_orders:
+            raise OrderRejected(
+                self.refuse_message, fractional_related=is_fractional_refusal(self.refuse_message)
+            )
+        if self.lose_leg == self._api_orders:
+            raise BrokerUnavailable(f"order state unknown for {leg.remark} (simulated)")
         if self.refuse_next_order is not None:
             message, self.refuse_next_order = self.refuse_next_order, None
             raise OrderRejected(message, fractional_related=is_fractional_refusal(message))
+        if not self.api_orders_fill:
+            return self._working(leg.code, leg.ref_qty, ask, amount=None, remark=leg.remark)
         return self._fill(leg.code, leg.ref_qty, ask, amount=None, remark=leg.remark)
 
     # --- simulation -----------------------------------------------------------------------
 
-    def manual_buy(self, code: str, amount_usd: Decimal, *, fraction: Decimal = WHOLE) -> str:
-        """The owner places an order by amount in the app. `fraction` below 1 fills part."""
+    def manual_buy(
+        self,
+        code: str,
+        amount_usd: Decimal,
+        *,
+        fraction: Decimal = WHOLE,
+        working: bool = False,
+    ) -> str:
+        """The owner places an order by amount in the app. `fraction` below 1 fills part;
+        `working` leaves it placed but not filled yet."""
         ask = self.quotes_by_code[code].ask
         qty = trunc_qty(amount_usd * fraction, ask, 4)
+        if working:
+            return self._working(code, qty, ask, amount=amount_usd, remark="")
         return self._fill(code, qty, ask, amount=amount_usd, remark="")
+
+    def _working(
+        self, code: str, qty: Decimal, price: Decimal, *, amount: Decimal | None, remark: str
+    ) -> str:
+        """An order placed and not filled: no cash moves, no fees."""
+        order_id = f"FAKE{self._next_id:08d}"
+        self._next_id += 1
+        when = self.now_utc().astimezone(NEW_YORK)
+        text = when.strftime("%Y-%m-%d %H:%M:%S")
+        self.orders.append(
+            (
+                when.date(),
+                BrokerOrder(
+                    order_id=order_id,
+                    code=code,
+                    side="BUY",
+                    order_type="MARKET",
+                    status="SUBMITTED",
+                    qty=qty if amount is None else ZERO,
+                    dealt_qty=ZERO,
+                    dealt_avg_price=ZERO,
+                    amount=amount,
+                    currency="USD",
+                    created_raw=text,
+                    updated_raw=text,
+                    remark=remark,
+                    last_error="",
+                ),
+            )
+        )
+        return order_id
 
     def _fill(
         self, code: str, qty: Decimal, price: Decimal, *, amount: Decimal | None, remark: str

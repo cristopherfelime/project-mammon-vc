@@ -191,7 +191,13 @@ class MammonBot(discord.Client):
             raise NotifierUnavailable("a configured channel cannot hold messages")
         return found
 
+    def _require_ready(self) -> None:
+        """Before login, discord.py raises odd errors; say plainly that Discord is not there."""
+        if not self.is_ready():
+            raise NotifierUnavailable("the Discord client is not connected yet")
+
     async def send_view(self, view: CardView) -> MessageRef:
+        self._require_ready()
         channel_id = self.channel_id(view.channel)
         approver = self.settings.discord_approver_user_id
         # Only the approver is ever pinged, and only for a halt or a top-up (plan 6.16).
@@ -209,7 +215,9 @@ class MammonBot(discord.Client):
                 message = await channel.send(
                     content=content, embed=embed_for(view), view=buttons, allowed_mentions=mentions
                 )
-        except UNREACHABLE as error:
+        except NotifierUnavailable:
+            raise
+        except Exception as error:  # the port promises NotifierUnavailable (Phase 5 review C1)
             raise NotifierUnavailable(
                 f"Discord refused the message: {type(error).__name__}"
             ) from None
@@ -225,6 +233,7 @@ class MammonBot(discord.Client):
         return await self.send_view(notice_view(notice))
 
     async def close_message(self, ref: MessageRef, status: MessageStatus, note: str) -> None:
+        self._require_ready()
         if ref.channel_id not in {self.channel_id(channel) for channel in Channel}:
             raise NotifierUnavailable("that message is not in a Mammon channel")
         try:
@@ -239,7 +248,9 @@ class MammonBot(discord.Client):
                 embeds[0] = embeds[0].copy()
                 embeds[0].add_field(name="Closed", value=line[:1024], inline=False)
             await message.edit(embeds=embeds, view=None)
-        except UNREACHABLE as error:
+        except NotifierUnavailable:
+            raise
+        except Exception as error:
             raise NotifierUnavailable(f"Discord refused the edit: {type(error).__name__}") from None
 
     # --- inbound: presses and commands ------------------------------------------------------

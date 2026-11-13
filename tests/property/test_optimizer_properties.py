@@ -129,17 +129,20 @@ def random_splits(draw: st.DrawFn, budget: Decimal, floors: Book) -> Book | None
 def test_the_result_is_never_worse_than_a_random_feasible_split(
     market: tuple[Book, Book, Decimal], data: st.DataObject, cap: Decimal
 ) -> None:
-    """Plan 7. Scope: budgets of USD 25 or more and below one share of every ETF.
+    """Plan 7. Scope: budgets of USD 25 or more, below one share, and at most USD 100.
 
-    Below 25 the micro-cash rule overrides the objective on purpose. At one share or more
-    an order moves to the standard fee tier (a jump of about USD 0.70), and the spec's
-    method checks friction only on the best split of each set of ETFs, so it can drop a
-    set that a different split under one share would have kept. That costs balance,
-    never safety; it is recorded as a known limit in AGENTS/STATE.md.
+    Below 25 the micro-cash rule overrides the objective on purpose. Above USD 100 a
+    single leg hits the USD 0.99 fractional platform-fee cap while a water-fill split across
+    two legs below USD 100 pays the full 0.99% on both; at one share or more an order moves
+    to the standard fee tier (a jump of about USD 0.70). Because the spec's method checks
+    friction only on the best split of each set of ETFs, either fee-cliff can drop a set
+    that a skewed split would have kept. That costs balance, never safety; it is recorded
+    as a known limit in AGENTS/STATE.md.
     """
     holdings, asks, fx = market
-    # Below one share even if the fill comes in 0.5% under the ask (the fee-tier cliff).
-    top = floor_cent(min(asks.values()) / FILL_SLIPPAGE_ALLOWANCE) - CENT
+    # Below one share even if the fill comes in 0.5% under the ask (the fee-tier cliff),
+    # and at most USD 100 (where the USD 0.99 fractional platform-fee cap flattens fees).
+    top = min(D("100.00"), floor_cent(min(asks.values()) / FILL_SLIPPAGE_ALLOWANCE) - CENT)
     assume(top >= MICRO_CASH_LIMIT_USD)
     budget = data.draw(_cents(str(MICRO_CASH_LIMIT_USD), str(top)))
     floors = {code: min_leg_usd(asks[code], 4) for code in TRADE_UNIVERSE}

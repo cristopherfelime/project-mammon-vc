@@ -266,6 +266,7 @@ class FakeChannel(discord.abc.Messageable):
 def with_channels(client: MammonBot, fail: bool = False) -> dict[int, FakeChannel]:
     channels = {cid: FakeChannel(cid, fail) for cid in (APPROVALS, ALERTS, LOG)}
     client.get_channel = channels.get  # type: ignore[method-assign, assignment]
+    client.is_ready = lambda: True  # type: ignore[method-assign]
     return channels
 
 
@@ -401,3 +402,26 @@ def test_a_cut_embed_says_so() -> None:
     assert embed.description is not None
     assert len(embed.description) <= 4096
     assert embed.description.endswith("\n[cut]\n```")
+
+
+async def test_before_login_posting_is_notifier_unavailable() -> None:
+    """Phase 5 review C1: a client not connected yet must not raise odd errors."""
+    client, _ = bot([])
+    with pytest.raises(NotifierUnavailable, match="not connected"):
+        await client.post_notice(Notice(kind=NoticeKind.LOG, key="K", title="T"))
+    with pytest.raises(NotifierUnavailable, match="not connected"):
+        await client.close_message(
+            MessageRef(channel_id=APPROVALS, message_id=5), MessageStatus.DONE, "x"
+        )
+
+
+async def test_any_error_below_discord_is_notifier_unavailable() -> None:
+    client, _ = bot([])
+    channels = with_channels(client)
+
+    async def odd(**kwargs: Any) -> Any:
+        raise AttributeError("'_MissingSentinel' object has no attribute 'is_set'")
+
+    channels[LOG].send = odd  # type: ignore[method-assign]
+    with pytest.raises(NotifierUnavailable):
+        await client.post_notice(Notice(kind=NoticeKind.LOG, key="DAILY", title="Daily line"))

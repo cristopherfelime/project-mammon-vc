@@ -308,13 +308,12 @@ def test_commands_are_the_approvers_only() -> None:
     assert unconfigured.code == "NOT_APPROVER"
 
 
-def test_a_lowered_stage_decides_nothing(repo: SqliteRepo) -> None:
-    """N1: after the owner lowers MAMMON_STAGE, an older brief's buttons are refused."""
+def test_a_changed_stage_decides_nothing(repo: SqliteRepo) -> None:
+    """N1 and the Phase 5 review: a cycle is worked only at its own stage."""
     open_brief(repo)  # a LIVE_MANUAL cycle
-    for lower in (Stage.SHADOW, Stage.DEV):
-        place = Place.from_settings(make_settings(lower, **DISCORD_VALUES))
+    for other in (Stage.SHADOW, Stage.DEV, Stage.LIVE_API):
+        place = Place.from_settings(make_settings(other, **DISCORD_VALUES))
         refusal = check_press(press(), place=place, ledger=repo, now_utc=NOW)
         assert refusal is not None
-        assert refusal.code == "STAGE_LOWERED"
-    higher = Place.from_settings(make_settings(Stage.LIVE_API))
-    assert check_press(press(), place=higher, ledger=repo, now_utc=NOW) is None
+        assert refusal.code == "STAGE_CHANGED"
+    assert check_press(press(), place=PLACE, ledger=repo, now_utc=NOW) is None

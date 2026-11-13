@@ -10,10 +10,12 @@ to 5 run here, in order. Any failure is a private reply that changes nothing.
    message the ledger recorded for it (an old brief's or card's button is refused).
 4. Approve, Abort and Confirm: the token's hash matches the stored one, the approval is
    still undecided, and the stored brief hash still matches the stored report.
-5. Approve, Abort and Confirm before `approve_by`; Done before `execute_by` (strictly).
+5. Approve, Abort and Confirm before `approve_by`; Done and Recheck before `execute_by`
+   (strictly).
 
-Also refused: any press on a SHADOW cycle (it never had buttons), and Confirm unless the
-cycle uses the API channel at a stage that may place orders. `check_command` applies
+Also refused: any press on a SHADOW cycle (it never had buttons), any press while the bot
+runs at another stage than the cycle's, and Confirm unless the cycle uses the API channel
+at a stage that may place orders. `check_command` applies
 checks 1 and 2 to the `/mammon` commands.
 
 The function only reads the ledger. It never decides, transitions or sends anything.
@@ -165,15 +167,13 @@ def check_press(
             return _refuse(
                 "STALE_BUTTON", "This order card is not the current one. Nothing was changed."
             )
-    # The stage now, for the buttons that decide (Phase 4 review N1): a brief from a higher
-    # stage is not approved after the owner lowered the stage, and SHADOW decides nothing.
-    if press.action in TOKEN_BUTTONS and (
-        (not place.stage.posts_actionable_cards and place.stage is not Stage.DEV)
-        or place.stage.rank < cycle.stage.rank
-    ):
+    # The stage now (Phase 4 review N1, Phase 5 review): a cycle is worked only at the stage
+    # it was created at. Lowered, a brief is not approved; changed either way, a fill is not
+    # judged with another stage's broker (DEV's is simulated).
+    if place.stage is not cycle.stage:
         return _refuse(
-            "STAGE_LOWERED",
-            f"The bot now runs at {place.stage.value}, below this brief's "
+            "STAGE_CHANGED",
+            f"The bot now runs at {place.stage.value}; this cycle belongs to "
             f"{cycle.stage.value}. Nothing was changed.",
         )
     # 4. Token and brief.
@@ -192,7 +192,7 @@ def check_press(
             return _refuse(
                 "PAST_DEADLINE", "The approval deadline has passed. Nothing was changed."
             )
-    if press.action is ButtonAction.DONE:
+    if press.action in (ButtonAction.DONE, ButtonAction.RECHECK):
         stored = ledger.get_interrogation(press.cycle_id)
         if stored is None:
             return _refuse("NO_REPORT", "I have no plan for this cycle. Nothing was changed.")

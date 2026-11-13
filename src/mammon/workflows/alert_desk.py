@@ -76,3 +76,29 @@ class AlertDesk:
     def resolve(self, key: str) -> None:
         """The condition behind `key` cleared: the next firing is news again."""
         self._ledger.resolve_alert(key, self._now())
+
+
+class MemoryAlerts:
+    """An alert table that forgets: for one-off runs (the terminal CLI) whose notices must
+    not mark an alert as already sent for the running bot (Phase 5 review)."""
+
+    def __init__(self) -> None:
+        self._records: dict[str, AlertRecord] = {}
+
+    def get_alert(self, key: str) -> AlertRecord | None:
+        return self._records.get(key)
+
+    def note_alert(self, key: str, kind: NoticeKind, at_utc: datetime) -> AlertRecord:
+        current = self._records.get(key)
+        count = 1 if current is None or current.resolved_at_utc else current.count + 1
+        first = at_utc if current is None or current.resolved_at_utc else current.first_sent_utc
+        record = AlertRecord(
+            key=key, kind=kind, first_sent_utc=first, last_sent_utc=at_utc, count=count
+        )
+        self._records[key] = record
+        return record
+
+    def resolve_alert(self, key: str, at_utc: datetime) -> None:
+        current = self._records.get(key)
+        if current is not None and current.resolved_at_utc is None:
+            self._records[key] = current.revalidated(resolved_at_utc=at_utc)

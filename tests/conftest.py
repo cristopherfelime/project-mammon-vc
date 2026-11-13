@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 from builders import NOW, make_api_report, make_settings
+from cycle_world import CycleWorld
 from fake_moomoo import default_scenario
 from harness import (
     CardHarness,
@@ -29,7 +30,6 @@ from harness import (
     CycleHarness,
     GatewayHarness,
     RepoHarness,
-    pending,
 )
 from ledger_steps import approve, open_brief
 from recording_sdk import Journal, make_recording_sdk
@@ -240,5 +240,8 @@ def card_harness() -> CardHarness:
 
 
 @pytest.fixture
-def cycle_harness() -> CycleHarness:
-    pending("mammon.workflows.review", 5, "cycle_harness")
+def cycle_harness(tmp_path: Path) -> Iterator[CycleHarness]:
+    """Phase 5: the workflows on FakeBroker, a recording notifier, a ledger and a set clock."""
+    world = CycleWorld(tmp_path)
+    yield world
+    world.close()
