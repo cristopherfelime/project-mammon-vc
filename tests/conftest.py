@@ -20,6 +20,8 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from builders import NOW, make_api_report, make_settings
+from fake_moomoo import default_scenario
 from harness import (
     CardHarness,
     CashHarness,
@@ -29,6 +31,13 @@ from harness import (
     RepoHarness,
     pending,
 )
+from ledger_steps import approve, open_brief
+from recording_sdk import Journal, make_recording_sdk
+
+from mammon.adapters.opend_gateway import OpenDGateway
+from mammon.adapters.persistence import SqliteRepo
+from mammon.domain.contracts import ExecChannel, Stage, intents_from_report
+from mammon.ports.repo import FACT_API_QTY_DECIMALS, FACT_FRACTIONAL_API
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROBE_PATH = REPO_ROOT / "scripts" / "probe_opend.py"
@@ -132,14 +141,82 @@ def cash_harness() -> CashHarness:
     return _DomainCash()
 
 
-@pytest.fixture
-def gateway_harness() -> GatewayHarness:
-    pending("mammon.adapters.opend_gateway", 3, "gateway_harness")
+class _GatewayOnRecordingSdk:
+    """Phase 3: a real `OpenDGateway` on the recording fake SDK. No network, no OpenD.
+
+    At LIVE_API the gateway is armed (the file exists in a temporary data folder), has a
+    trade password (`make_settings`), and its ledger says `fractional_api` is true with
+    three-decimal quantities. The clock and the quotes are on the session day of the
+    default API brief (2026-12-03, 10:00 in New York), and the ledger holds that brief's
+    intents, stored through the normal approval steps, so an ordinary API intent reaches
+    the SDK while anything else is refused.
+    """
+
+    def __init__(self, folder: Path) -> None:
+        self._folder = folder
+        self._scenario = default_scenario()
+        self._scenario.now = NOW  # the session day of the default brief
+        for row in self._scenario.snapshots.values():
+            row["update_time"] = "2026-12-03 09:59:58"  # New York time, 2 s before NOW
+        self._journal = Journal()
+        self.ledger = SqliteRepo(folder / "ledger.sqlite3")
+        self.ledger.set_fact(FACT_FRACTIONAL_API, "true", NOW)
+        self.ledger.set_fact(FACT_API_QTY_DECIMALS, "3", NOW)
+        report = open_brief(
+            self.ledger, exec_channel=ExecChannel.API, orders=make_api_report().orders
+        )
+        approve(self.ledger)
+        self.ledger.save_intents(intents_from_report(report), NOW)
+        self.account = self.build(Stage.DEV).resolve_account("5157")
+
+    def build(self, stage: Stage) -> OpenDGateway:
+        settings = make_settings(stage, db_path=self._folder / "data" / "mammon.sqlite3")
+        if stage.may_place_orders:
+            settings.live_api_armed_path.parent.mkdir(parents=True, exist_ok=True)
+            settings.live_api_armed_path.touch()
+        return OpenDGateway(
+            settings,
+            ledger=self.ledger,
+            sdk=make_recording_sdk(self._scenario, self._journal),
+            tcp_check=lambda host, port, timeout: None,
+            now_utc=lambda: self._scenario.now,
+            sleep=lambda seconds: None,
+        )
+
+    def sdk_calls(self) -> list[str]:
+        return list(self._journal.calls)
+
+    def last_order_kwargs(self) -> dict[str, object]:
+        assert self._journal.orders, "place_order was never called"
+        return dict(self._journal.orders[-1])
 
 
 @pytest.fixture
-def repo_harness() -> RepoHarness:
-    pending("mammon.adapters.persistence", 3, "repo_harness")
+def gateway_harness(tmp_path: Path) -> Iterator[GatewayHarness]:
+    harness = _GatewayOnRecordingSdk(tmp_path)
+    yield harness
+    harness.ledger.close()
+
+
+class _SqliteLedgers:
+    """Phase 3: a new, empty SQLite ledger per `make()`, each in its own file."""
+
+    def __init__(self, folder: Path) -> None:
+        self._folder = folder
+        self.made: list[SqliteRepo] = []
+
+    def make(self) -> SqliteRepo:
+        repo = SqliteRepo(self._folder / f"ledger-{len(self.made)}.sqlite3")
+        self.made.append(repo)
+        return repo
+
+
+@pytest.fixture
+def repo_harness(tmp_path: Path) -> Iterator[RepoHarness]:
+    ledgers = _SqliteLedgers(tmp_path)
+    yield ledgers
+    for repo in ledgers.made:
+        repo.close()
 
 
 @pytest.fixture(scope="session")
