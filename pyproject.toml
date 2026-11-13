@@ -1,0 +1,75 @@
+[project]
+name = "mammon"
+version = "0.1.0"
+description = "Buy-only DCA and rebalancing bot for one Moomoo Malaysia account. Every purchase needs human approval."
+readme = "README.md"
+# moomoo-api 10.12.7208 was verified on Python 3.12 (plan 6.1). Do not widen without re-checking.
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "moomoo-api==10.12.7208",
+    "pydantic>=2.14,<2.15",
+    "pydantic-settings>=2.16,<2.17",
+    "python-dotenv>=1.0",             # already installed by pydantic-settings; settings.py imports it
+    "APScheduler>=3.11,<3.12",        # the 3.x line, not 4
+    "discord.py>=2.7,<2.8",
+    "exchange-calendars>=4.13,<4.14",
+    "httpx>=0.28,<1",
+    "rich>=14",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=1",
+    "hypothesis>=6",
+    "time-machine>=2",
+    "ruff>=0.14",
+    "mypy>=1.18",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mammon"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+# `opend` tests talk to a real OpenD and the real account (read-only). They are owner-run
+# only, so the default run deselects them. The owner runs them with: uv run pytest -m opend
+addopts = "-ra --strict-markers --strict-config --import-mode=importlib -m 'not opend'"
+markers = [
+    "opend: needs a running OpenD and the real account, read-only. Owner-run only, never in CI.",
+]
+pythonpath = ["tests/support"]   # shared fakes, importable from any test file
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W",  # pycodestyle, pyflakes
+    "I",            # import order
+    "B",            # bugbear
+    "UP",           # modern syntax
+    "SIM",          # simplifications
+    "RUF",          # ruff's own
+    "DTZ",          # no naive datetimes: every time in this project carries a zone
+]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+# These packages ship no type information.
+module = ["moomoo", "moomoo.*", "apscheduler", "apscheduler.*", "exchange_calendars", "exchange_calendars.*"]
+ignore_missing_imports = true
