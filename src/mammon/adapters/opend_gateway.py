@@ -55,6 +55,7 @@ from decimal import Decimal
 from typing import Any, Final, Protocol
 from zoneinfo import ZoneInfo
 
+from mammon.adapters.revalidate import revalidated_intent
 from mammon.config.settings import Settings
 from mammon.domain.contracts import (
     API_REMARK_PREFIX,
@@ -332,19 +333,6 @@ def is_fractional_refusal(message: str) -> bool:
 def _mentions_transport(message: str) -> bool:
     lowered = message.lower()
     return any(word in lowered for word in _TRANSPORT_WORDS)
-
-
-def revalidated_intent(intent: OrderIntent) -> OrderIntent:
-    """The intent validated again as a plain `OrderIntent` (review finding L2).
-
-    Read field by field and validated by the base class, so neither `model_construct` nor a
-    subclass that overrides a method can carry a forged field past the validators.
-    """
-    data = {name: getattr(intent, name) for name in OrderIntent.model_fields}
-    leg = OrderIntent.model_validate(data)
-    if type(leg) is not OrderIntent or leg.code not in TRADE_UNIVERSE or leg.side != "BUY":
-        raise ContractViolation("the intent is not a plain market buy of the trade universe")
-    return leg
 
 
 # --- the gateway ------------------------------------------------------------------------

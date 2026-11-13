@@ -376,6 +376,7 @@ name = "mammon"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "aiohttp" },
     { name = "apscheduler" },
     { name = "discord-py" },
     { name = "exchange-calendars" },
@@ -399,6 +400,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.14,<4" },
     { name = "apscheduler", specifier = ">=3.11,<3.12" },
     { name = "discord-py", specifier = ">=2.7,<2.8" },
     { name = "exchange-calendars", specifier = ">=4.13,<4.14" },

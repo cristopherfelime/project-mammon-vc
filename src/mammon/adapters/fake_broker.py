@@ -23,11 +23,8 @@ from decimal import ROUND_FLOOR, Decimal
 from typing import Final
 from zoneinfo import ZoneInfo
 
-from mammon.adapters.opend_gateway import (
-    MAX_ASK_MOVE,
-    is_fractional_refusal,
-    revalidated_intent,
-)
+from mammon.adapters.opend_gateway import MAX_ASK_MOVE, is_fractional_refusal
+from mammon.adapters.revalidate import revalidated_intent
 from mammon.domain.calendar import CalendarRangeError, UsCalendar
 from mammon.domain.contracts import (
     ACCOUNT_SUFFIX,

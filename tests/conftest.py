@@ -34,9 +34,11 @@ from harness import (
 from ledger_steps import approve, open_brief
 from recording_sdk import Journal, make_recording_sdk
 
+from mammon.adapters.discord_bot.cards import brief_view, order_card_view
 from mammon.adapters.opend_gateway import OpenDGateway
 from mammon.adapters.persistence import SqliteRepo
 from mammon.domain.contracts import ExecChannel, Stage, intents_from_report
+from mammon.ports.notifier import BriefCard, OrderCard
 from mammon.ports.repo import FACT_API_QTY_DECIMALS, FACT_FRACTIONAL_API
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -219,9 +221,22 @@ def repo_harness(tmp_path: Path) -> Iterator[RepoHarness]:
         repo.close()
 
 
+class _CardBuilders:
+    """Phase 4: the Discord card builders with the default settings (cycle cap USD 250)."""
+
+    def __init__(self) -> None:
+        self.settings = make_settings()
+
+    def brief_text(self, card: BriefCard) -> str:
+        return brief_view(card, self.settings).text
+
+    def order_card_text(self, card: OrderCard) -> str:
+        return order_card_view(card, self.settings).text
+
+
 @pytest.fixture(scope="session")
 def card_harness() -> CardHarness:
-    pending("mammon.adapters.discord_bot.cards", 4, "card_harness")
+    return _CardBuilders()
 
 
 @pytest.fixture
