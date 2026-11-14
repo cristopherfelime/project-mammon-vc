@@ -8,8 +8,10 @@ leg order, still PENDING:
   becomes REJECTED, and it and every leg not yet sent go to an order card
   (EXECUTING -> HALTED_API_LIMITATION -> AWAITING_MANUAL_FILL);
 - refused for another reason: an ORDER_REJECTED halt;
-- anything else (the answer was lost, the gateway refused): the leg becomes UNKNOWN and
-  the cycle halts with ORDER_STATE_UNKNOWN. Nothing is ever resubmitted.
+- anything else (the answer was lost, the gateway refused, an error of a kind nobody
+  planned for, the ledger failing after a send): the leg becomes UNKNOWN and the cycle
+  halts with ORDER_STATE_UNKNOWN. Nothing is ever resubmitted, and the cycle never
+  stays in EXECUTING.
 
 Trading is locked again in `finally`, whatever happened. Sent orders are then followed
 to a terminal status (up to 5 minutes, polling) and the cycle finishes like a manual one.
@@ -19,7 +21,7 @@ from __future__ import annotations
 
 from typing import Final
 
-from mammon.domain.contracts import BotState, ContractViolation, OutcomeClass
+from mammon.domain.contracts import AllowedTradeTicker, BotState, ContractViolation, OutcomeClass
 from mammon.ports.errors import OrderRejected, PortError
 from mammon.ports.repo import FACT_FRACTIONAL_API, CycleRecord, IntentStatus
 from mammon.workflows.context import Deps, end_cycle, log
@@ -64,11 +66,13 @@ async def execute_api(deps: Deps, cycle: CycleRecord) -> str:
         return "Trading could not be unlocked; nothing was placed. Halted."
     outcome = "SENT"
     detail = ""
+    in_flight: AllowedTradeTicker | None = None  # sent or being sent, not yet recorded
     try:
         for tracked in repo.intents(cycle.cycle_id):
             if tracked.status is not IntentStatus.PENDING:
                 continue
             intent = tracked.intent
+            in_flight = intent.code
             try:
                 await deps.call(broker.place_market_buy, account, intent)
             except OrderRejected as refusal:
@@ -78,20 +82,29 @@ async def execute_api(deps: Deps, cycle: CycleRecord) -> str:
                 outcome = "FRACTIONAL" if refusal.fractional_related else "REJECTED"
                 detail = str(refusal)
                 break
-            except (PortError, ContractViolation, ValueError) as error:
-                repo.set_intent_status(
-                    cycle.cycle_id, intent.code, IntentStatus.UNKNOWN, deps.clock.now_utc()
-                )
+            except Exception as error:  # whatever it was, the order may exist
                 outcome = "UNKNOWN"
-                detail = f"{type(error).__name__}: {error}"
+                if isinstance(error, PortError | ContractViolation):
+                    detail = f"{type(error).__name__}: {error}"  # the gateway masks its own
+                else:  # unplanned: its text is not masked, so only its type is shown
+                    log.exception("unexpected error while sending %s", intent.code)
+                    detail = type(error).__name__
+                _mark_unknown(deps, cycle.cycle_id, intent.code)
                 break
             repo.set_intent_status(
                 cycle.cycle_id, intent.code, IntentStatus.SUBMITTED, deps.clock.now_utc()
             )
+            in_flight = None
+    except Exception as error:  # the ledger failed between sends: what was sent is unclear
+        log.exception("the send loop of %s failed", cycle.cycle_id)
+        outcome = "UNKNOWN"
+        detail = f"{type(error).__name__} while recording the orders"
+        if in_flight is not None:  # its order may exist although the ledger does not say so
+            _mark_unknown(deps, cycle.cycle_id, in_flight)
     finally:
         try:
             await deps.call(broker.lock)
-        except PortError as error:
+        except Exception as error:  # the halt below must still be reached
             log.error("trading could not be locked again: %s", error)
 
     if outcome == "FRACTIONAL":
@@ -137,7 +150,9 @@ async def follow_and_finish(deps: Deps, cycle_id: str) -> None:
             await deps.clock.sleep(FOLLOW_POLL_S)
             waited += FOLLOW_POLL_S
         await finish(deps, cycle, report)
-    except (PortError, ContractViolation, ValueError) as error:
+    except Exception as error:  # orders were sent: no error may leave the cycle EXECUTING
+        if not isinstance(error, PortError | ContractViolation):
+            log.exception("unexpected error while following the orders of %s", cycle_id)
         current = deps.repo.get_cycle(cycle_id)
         if current is not None and current.state is BotState.EXECUTING:
             await end_cycle(
@@ -148,6 +163,14 @@ async def follow_and_finish(deps: Deps, cycle_id: str) -> None:
                 outcome=OutcomeClass.HALT,
                 lines=(f"Following the sent orders failed: {type(error).__name__}.",),
             )
+
+
+def _mark_unknown(deps: Deps, cycle_id: str, code: AllowedTradeTicker) -> None:
+    """Record that this leg's order may exist. Best effort: the halt follows either way."""
+    try:
+        deps.repo.set_intent_status(cycle_id, code, IntentStatus.UNKNOWN, deps.clock.now_utc())
+    except Exception:
+        log.exception("could not mark %s of %s as UNKNOWN", code, cycle_id)
 
 
 async def _hand_to_card(deps: Deps, cycle: CycleRecord) -> str:

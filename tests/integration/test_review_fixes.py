@@ -139,8 +139,62 @@ async def test_a_card_whose_post_was_lost_is_never_posted_blind_again(tmp_path: 
         assert len(world.notifier.order_cards()) == 1  # never a second card
         keys = [n.key for n in world.notifier.notices()]
         assert keys.count(f"CARD_UNCONFIRMED:{cycle_of(world)}") == 1
+        # The notice carries the card's legs, total and deadline (review N3).
+        (notice,) = [n for n in world.notifier.notices() if n.key.startswith("CARD_UNCONFIRMED")]
+        (card,) = world.notifier.order_cards()
+        text = "\n".join(notice.lines)
+        for intent in card.intents:
+            assert f"{intent.code.split('.')[1]}: ${intent.target_notional_usd}" in text
+        assert f"Total ${card.total_notional_usd}. Do not place these after" in text
+        assert "15:50 ET" in text  # execute_by: ten minutes before the close
         # The baseline was taken at approval, so the owner's fills are recognised.
         assert state(world, cycle_of(world)) is BotState.AWAITING_T1_FX_SWEEP
+    finally:
+        world.close()
+
+
+async def test_the_unconfirmed_card_notice_never_shows_legs_above_the_cap(tmp_path: Path) -> None:
+    """The card's post is lost, then the bot restarts with a lower cycle cap: the notice
+    must hold the legs to the cap as the card builder does, and show none (review N3)."""
+    world = CycleWorld(tmp_path)
+    try:
+        world.notifier = LostCardReply(world.settings)
+        rebuilt(world)
+        await world.poll(now_utc=NOW)
+        await world.press(ButtonAction.APPROVE, user_id=APPROVER_ID, at_utc=NOW)
+        legs = world.intents()
+        assert sum((leg.target_notional_usd for leg in legs), start=D("0")) > D("50.00")
+        rebuilt(world, max_cycle_usd=D("50.00"))
+        world.clock.now = NOW + timedelta(minutes=1)
+        await tick(world.deps)
+        (notice,) = [n for n in world.notifier.notices() if n.key.startswith("CARD_UNCONFIRMED")]
+        text = "\n".join(notice.lines)
+        assert "Do not place anything for this cycle" in text
+        for leg in legs:
+            assert str(leg.target_notional_usd) not in text
+            assert leg.code.split(".")[1] not in text
+        assert len(world.notifier.order_cards()) == 1  # still never a second card
+        # The fill watch carries on, and ends the cycle with nothing bought.
+        assert state(world, cycle_of(world)) is BotState.AWAITING_MANUAL_FILL
+        world.clock.now = EXECUTE_BY + timedelta(minutes=26)
+        await tick(world.deps)
+        assert world.repo.open_cycle() is None
+    finally:
+        world.close()
+
+
+async def test_the_unconfirmed_card_notice_is_tagged_at_dev(tmp_path: Path) -> None:
+    """DEV runs on the fake broker: its legs must never pass for live ones (review L4)."""
+    world = CycleWorld(tmp_path, Stage.DEV, **DISCORD_VALUES)
+    try:
+        world.notifier = LostCardReply(world.settings)
+        rebuilt(world)
+        await world.poll(now_utc=NOW)
+        await world.press(ButtonAction.APPROVE, user_id=APPROVER_ID, at_utc=NOW)
+        world.clock.now = NOW + timedelta(minutes=1)
+        await tick(world.deps)
+        (notice,) = [n for n in world.notifier.notices() if n.key.startswith("CARD_UNCONFIRMED")]
+        assert notice.title.startswith("[DEV] ")
     finally:
         world.close()
 
@@ -331,13 +385,62 @@ async def test_g1_sees_a_fill_that_never_settled(world: CycleWorld) -> None:
 
 async def test_approve_checks_the_approved_amounts_against_fresh_cash(world: CycleWorld) -> None:
     await world.poll(now_utc=NOW)
-    world.broker.my_cash -= D("4.00")  # the brief's 103.50 no longer fits
+    # RM 6.00 (about USD 1.47) less: the legs plus fees still fit the cash, but fees and
+    # the drift reserve no longer do (G9). The fresh plan moves under USD 1.00 a leg, so
+    # only the check on the approved amounts catches it.
+    world.broker.my_cash -= D("6.00")
     answer = await world.press(
         ButtonAction.APPROVE, user_id=APPROVER_ID, at_utc=NOW + timedelta(minutes=1)
     )
     assert answer.startswith("Not approved")
-    assert "no longer fit your cash" in answer
+    assert "no longer fit your cash (RESERVE_NOT_MET)" in answer
     assert world.intents() == []
+    assert world.order_cards() == []
+
+
+@pytest.mark.parametrize("uptick", ["0.0004", "0.0050", "0.0200"])
+async def test_approve_survives_a_small_rise_in_the_exchange_rate(
+    world: CycleWorld, uptick: str
+) -> None:
+    """The plan is limited by the net cash, so any rise leaves the legs above the fresh
+    net figure. The buffer they were planned inside absorbs it (money second pass N1)."""
+    await world.poll(now_utc=NOW)
+    (brief,) = world.briefs()
+    assert brief.report.budget_limited_by == "NET_CASH"
+    world.broker.fx += D(uptick)
+    answer = await world.press(
+        ButtonAction.APPROVE, user_id=APPROVER_ID, at_utc=NOW + timedelta(minutes=1)
+    )
+    assert answer.startswith("Approved")
+    assert [i.target_notional_usd for i in world.intents()] == [
+        leg.target_notional_usd for leg in brief.report.orders
+    ]  # the amounts the owner saw, unchanged
+    assert len(world.order_cards()) == 1
+
+
+@pytest.mark.parametrize(
+    ("what", "change", "reason"),
+    [
+        ("fx", "0.0600", "RESERVE_NOT_MET"),  # the rate takes about USD 1.56 of the cash
+        ("cash", "-5.00", "RESERVE_NOT_MET"),
+        ("cash", "-20.00", "moved by more than"),  # about USD 4.90: buying would borrow
+    ],
+)
+async def test_approve_still_refuses_when_the_reserve_or_the_cash_is_breached(
+    world: CycleWorld, what: str, change: str, reason: str
+) -> None:
+    await world.poll(now_utc=NOW)
+    if what == "fx":
+        world.broker.fx += D(change)
+    else:
+        world.broker.my_cash += D(change)
+    answer = await world.press(
+        ButtonAction.APPROVE, user_id=APPROVER_ID, at_utc=NOW + timedelta(minutes=1)
+    )
+    assert answer.startswith("Not approved")
+    assert reason in answer
+    assert world.intents() == []
+    assert world.order_cards() == []
 
 
 async def test_a_cycle_of_another_stage_is_left_alone(world: CycleWorld) -> None:
@@ -447,6 +550,26 @@ async def _confirm(world: CycleWorld) -> str:
         pressed_at_utc=world.clock.now,
     )
     return (await world.interactions.on_button(press)).text
+
+
+async def test_api_legs_keep_the_whole_buffer_on_recheck(tmp_path: Path) -> None:
+    """Fixed-quantity orders can cost up to 1% more than their target, so the buffer the
+    manual amount card may use stays untouched on the API channel (money review L1)."""
+    api_world = CycleWorld(tmp_path, Stage.LIVE_API)
+    try:
+        await api_world.poll(now_utc=NOW)
+        cycle_id = cycle_of(api_world)
+        first = await api_world.press(ButtonAction.APPROVE, user_id=APPROVER_ID, at_utc=NOW)
+        assert first.startswith("Confirm buy of $")
+        api_world.broker.fx += D("0.0050")  # the same rise a manual amount card survives
+        api_world.clock.now = NOW + timedelta(minutes=1)
+        answer = await _confirm(api_world)
+        assert answer.startswith("Not approved")
+        assert "no longer fit your cash (PLAN_EXCEEDS_CASH)" in answer
+        assert api_world.broker.orders == []  # nothing was sent
+        assert api_world.repo.intents(cycle_id) == []
+    finally:
+        api_world.close()
 
 
 async def test_api_ask_move_over_one_percent_supersedes_on_recheck(tmp_path: Path) -> None:

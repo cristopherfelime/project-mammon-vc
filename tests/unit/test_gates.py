@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any
 
 import pytest
@@ -55,6 +55,7 @@ def gates(
         session_windows=session_windows,
         now_utc=facts.pop("now", NOW),
         limits=facts.pop("limits", LIMITS),
+        require_buffer=facts.pop("require_buffer", True),
         facts=CycleFacts(**facts),
     )
 
@@ -140,6 +141,63 @@ def test_g2_a_plan_above_the_cash_is_a_halt(session_windows: SessionWindows) -> 
     assert ("G2", "PLAN_EXCEEDS_CASH", OutcomeClass.HALT) in [
         (f.gate, f.reason, f.outcome) for f in failures
     ]
+
+
+def _cash_of(gross: Decimal) -> AccountReviewSnapshot:
+    """Plan A's account after its cash moved to `gross` (buffer 4.50 as planned)."""
+    return make_snapshot(
+        unleveraged_gross_cash_usd=gross, net_deployable_usd=max(D("0"), gross - D("4.50"))
+    )
+
+
+def _plan_a_total_and_fees() -> tuple[Decimal, Decimal]:
+    legs = plan_a_legs()
+    total = sum((leg.target_notional_usd for leg in legs), start=D("0"))
+    fees = sum((leg.est_total_fee_usd for leg in legs), start=D("0"))
+    return total, fees
+
+
+def test_g2_legs_planned_from_the_snapshot_must_leave_the_buffer_whole(
+    session_windows: SessionWindows,
+) -> None:
+    # One cent less cash than the plan was made from: the legs no longer fit the net cash.
+    failures = gates(session_windows, _cash_of(D("107.99"))).failures
+    assert [(f.gate, f.reason) for f in failures] == [("G2", "PLAN_EXCEEDS_CASH")]
+
+
+def test_g2_approved_legs_may_use_the_buffer_they_were_planned_inside(
+    session_windows: SessionWindows,
+) -> None:
+    # The same cent, and then a dollar, on legs already shown to the owner: the buffer
+    # absorbs it. Zero leverage and the reserve still hold, so every gate passes.
+    for gross in (D("107.99"), D("107.00")):
+        assert gates(session_windows, _cash_of(gross), require_buffer=False).all_passed, gross
+
+
+def test_g9_still_refuses_approved_legs_that_leave_too_little(
+    session_windows: SessionWindows,
+) -> None:
+    # Legs plus fees still fit the cash (no leverage), but fees and the 1.5% reserve do not.
+    total, fees = _plan_a_total_and_fees()
+    gross = (total + fees).quantize(D("0.01"), rounding=ROUND_CEILING) + D("0.50")
+    assert total + fees <= gross and gross - total < fees + D("0.015") * total
+    results = gates(session_windows, _cash_of(gross), require_buffer=False)
+    assert single_failure(results) == ("G9", "RESERVE_NOT_MET", OutcomeClass.HALT)
+
+
+def test_g2_zero_leverage_still_refuses_approved_legs_above_the_cash(
+    session_windows: SessionWindows,
+) -> None:
+    # One cent short of legs plus fees: buying would borrow. G2 fails with or without
+    # the buffer clause, and so does G9.
+    total, fees = _plan_a_total_and_fees()
+    gross = (total + fees).quantize(D("0.01"), rounding=ROUND_FLOOR) - D("0.01")
+    for require_buffer in (True, False):
+        failures = gates(session_windows, _cash_of(gross), require_buffer=require_buffer).failures
+        assert [(f.gate, f.reason, f.outcome) for f in failures] == [
+            ("G2", "PLAN_EXCEEDS_CASH", OutcomeClass.HALT),
+            ("G9", "RESERVE_NOT_MET", OutcomeClass.HALT),
+        ]
 
 
 def test_g3_a_closed_market_is_a_skip() -> None:

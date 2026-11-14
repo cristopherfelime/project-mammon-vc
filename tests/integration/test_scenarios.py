@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 from builders import APPROVE_BY, APPROVER_ID, EXECUTE_BY, NOW, STRANGER_ID
@@ -574,6 +575,84 @@ async def test_e21_an_unknown_order_state_halts(api_world: CycleWorld) -> None:
     assert state(api_world, cycle_id) is BotState.HALTED_RISK_GUARD
     assert api_world.repo.intents(cycle_id)[0].status is IntentStatus.UNKNOWN
     assert api_world.order_cards() == []  # never handed to a card: it may exist
+
+
+async def test_e21_an_unexpected_error_while_sending_halts(
+    api_world: CycleWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An error of a kind nobody planned for, on the second leg: the order may exist, so
+    the cycle halts as ORDER_STATE_UNKNOWN and never stays in EXECUTING (review N4)."""
+    cycle_id = await api_brief(api_world)
+    real = api_world.broker.place_market_buy
+    calls = 0
+
+    def flaky(account: Any, intent: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise KeyError("order_id 123456789")  # e.g. the answer could not be parsed
+        return real(account, intent)
+
+    monkeypatch.setattr(api_world.broker, "place_market_buy", flaky)
+    answer = await confirm(api_world)
+    assert "ORDER_STATE_UNKNOWN" in answer
+    assert state(api_world, cycle_id) is BotState.HALTED_RISK_GUARD
+    assert [t.status for t in api_world.repo.intents(cycle_id)] == [
+        IntentStatus.SUBMITTED,
+        IntentStatus.UNKNOWN,
+        IntentStatus.PENDING,  # never sent
+    ]
+    assert calls == 2 and len(api_world.broker.orders) == 1
+    assert not api_world.broker.unlocked  # trading was locked again
+    assert api_world.order_cards() == []
+    # An unplanned error's text is not masked, so only its type reaches Discord.
+    shown = [answer] + [line for n in api_world.notifier.notices() for line in (n.title, *n.lines)]
+    assert any("KeyError" in line for line in shown)
+    assert not any("123456789" in line for line in shown)
+
+
+async def test_e21_a_ledger_failure_after_a_send_halts(
+    api_world: CycleWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The order went out but could not be recorded: halt, and send nothing more."""
+    cycle_id = await api_brief(api_world)
+    real = api_world.repo.set_intent_status
+
+    def failing(cycle: str, code: Any, status: IntentStatus, at_utc: datetime) -> None:
+        if status is IntentStatus.SUBMITTED:
+            raise RuntimeError("disk full (simulated)")
+        real(cycle, code, status, at_utc)
+
+    monkeypatch.setattr(api_world.repo, "set_intent_status", failing)
+    answer = await confirm(api_world)
+    assert "ORDER_STATE_UNKNOWN" in answer
+    assert state(api_world, cycle_id) is BotState.HALTED_RISK_GUARD
+    assert len(api_world.broker.orders) == 1  # the first leg only
+    assert not api_world.broker.unlocked
+    # The leg whose order exists is not left looking unsent.
+    assert [t.status for t in api_world.repo.intents(cycle_id)] == [
+        IntentStatus.UNKNOWN,
+        IntentStatus.PENDING,
+        IntentStatus.PENDING,
+    ]
+
+
+async def test_e21_an_unexpected_error_while_following_halts(
+    api_world: CycleWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every leg was sent; reading the fills then fails in an unplanned way."""
+    cycle_id = await api_brief(api_world)
+
+    async def broken(deps: Any, cycle: Any) -> Any:
+        raise KeyError("dealt_qty")
+
+    monkeypatch.setattr("mammon.workflows.execute_api.check_fills", broken)
+    await confirm(api_world)
+    assert state(api_world, cycle_id) is BotState.HALTED_RISK_GUARD
+    cycle = api_world.repo.get_cycle(cycle_id)
+    assert cycle is not None and cycle.outcome == "ORDER_STATE_UNKNOWN"
+    assert len(api_world.broker.orders) == 3
+    assert [t.status for t in api_world.repo.intents(cycle_id)] == [IntentStatus.SUBMITTED] * 3
 
 
 # --- E22 to E24 --------------------------------------------------------------------------------

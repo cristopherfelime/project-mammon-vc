@@ -355,8 +355,18 @@ async def recheck(
     for leg in old.orders:
         if leg.target_notional_usd < min_leg_usd(fresh_asks[leg.code], leg.qty_decimals):
             return f"the {leg.code.split('.')[1]} leg is now below its minimum order"
-    # The approved legs themselves, not only the fresh plan, must fit every gate on fresh
-    # data: zero leverage (G2), reserve (G9), friction (G5), session and quotes.
+    # The approved legs themselves, not only the fresh plan, must pass the gates on fresh
+    # data: zero leverage (G2: legs plus fees within the cash), the reserve (G9), friction
+    # (G5), session and quotes.
+    #
+    # Legs the owner places by amount cost what the card says, so the plan-time safety
+    # buffer is not demanded again on top of them: a one-cent move in the exchange rate
+    # would otherwise refuse every approval of a plan limited by the net cash. Legs sent
+    # as a fixed quantity (the API channel, a Quantity-mode card) can cost up to 1% more
+    # than their target, so they keep the whole buffer as before (review L1).
+    fixed_quantity = (
+        cycle.exec_channel is ExecChannel.API or deps.settings.card_entry_mode is CardEntryMode.QTY
+    )
     approved = evaluate_gates(
         snapshot,
         old.orders,
@@ -364,6 +374,7 @@ async def recheck(
         now_utc=now,
         limits=deps.limits,
         facts=facts,
+        require_buffer=fixed_quantity,
     )
     if not approved.all_passed:
         first = approved.failures[0]

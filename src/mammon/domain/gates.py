@@ -155,8 +155,17 @@ def evaluate_gates(
     now_utc: datetime,
     limits: GateLimits,
     facts: CycleFacts,
+    require_buffer: bool = True,
 ) -> GateResults:
-    """Run G1 to G10 on a snapshot and the legs planned from it (plan 6.7)."""
+    """Run G1 to G10 on a snapshot and a set of legs (plan 6.7).
+
+    `require_buffer` is True for legs planned from this snapshot: they must fit inside
+    the net cash, which leaves the safety buffer whole. It is False only when legs the
+    owner was shown are checked again on a later snapshot (6.13 step 1). Their buffer was
+    set aside when they were planned, and it is there to absorb small moves in prices and
+    the exchange rate since then, so it is not demanded a second time. Zero leverage
+    (legs plus fees within the gross cash) and the reserve of G9 hold either way.
+    """
     failures: list[GateFailure] = []
 
     def fail(gate: str, reason: str, outcome: OutcomeClass) -> None:
@@ -179,7 +188,8 @@ def evaluate_gates(
     # beyond a micro-debit is outstanding (F2 rules 3 and 4).
     if snapshot.my_cash < -MICRO_DEBIT_MYR:
         fail("G2", "RINGGIT_DEBIT_ABOVE_LIMIT", OutcomeClass.WAIT)
-    if total > cash.net_usd or total + fees > cash.gross_usd:
+    eats_buffer = require_buffer and total > cash.net_usd
+    if eats_buffer or total + fees > cash.gross_usd:
         fail("G2", "PLAN_EXCEEDS_CASH", OutcomeClass.HALT)
 
     # G3 session: the window, the live state of all three ETFs, and the clock.
