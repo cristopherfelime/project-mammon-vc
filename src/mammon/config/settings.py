@@ -62,6 +62,9 @@ DRIFT_RESERVE_MAX: Final = Decimal("0.030")
 DRIFT_RESERVE_DEFAULT: Final = Decimal("0.015")
 APPROVAL_CUTOFF_MIN_MINUTES: Final = 15
 APPROVAL_CUTOFF_MAX_MINUTES: Final = 30
+REPOLL_MIN_DEFAULT: Final = 15
+REPOLL_MIN_LOWEST: Final = 5  # 0 switches re-polling off
+REPOLL_MIN_HIGHEST: Final = 120
 MAX_CYCLE_DEFAULT_USD: Final = Decimal("250")
 
 _MD5_HEX: Final = re.compile(r"[0-9a-f]{32}")
@@ -195,6 +198,8 @@ class Settings(BaseSettings):
     card_entry_mode: CardEntryMode = Field(
         default=CardEntryMode.AMOUNT, validation_alias="MAMMON_CARD_ENTRY_MODE"
     )
+    # Minutes between review attempts inside a session (second plan WP-02 d); 0: off.
+    repoll_min: int = Field(default=REPOLL_MIN_DEFAULT, validation_alias="MAMMON_REPOLL_MIN")
     # NoDecode: without it the loader tries to read the text 00:30-08:00 as JSON.
     quiet_hours_myt: Annotated[QuietHours, NoDecode] = Field(
         default=QuietHours(start=time(0, 30), end=time(8, 0)),
@@ -213,6 +218,16 @@ class Settings(BaseSettings):
     def _blank_means_not_set(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator("repoll_min")
+    @classmethod
+    def _repoll_in_bounds(cls, value: int) -> int:
+        if value != 0 and not REPOLL_MIN_LOWEST <= value <= REPOLL_MIN_HIGHEST:
+            raise ValueError(
+                f"MAMMON_REPOLL_MIN must be 0 (off) or {REPOLL_MIN_LOWEST} to "
+                f"{REPOLL_MIN_HIGHEST} minutes"
+            )
         return value
 
     @field_validator("quiet_hours_myt", mode="before")

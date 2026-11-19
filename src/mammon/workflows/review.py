@@ -12,6 +12,10 @@ creates a cycle, so an ordinary closed day leaves one log line and nothing else:
 
 Then a cycle is created (REVIEWING), the snapshot taken, the report built with every gate,
 and a brief posted, each transition written before its side effect (A14).
+
+Every attempt, on every path out, is recorded in the `last_review` fact (second plan
+WP-02 d): the re-poll rules read it. A re-poll (`trigger="REPOLL"`) that ends as a skip
+with the same code as the attempt before it in the session posts nothing (WP-02 e).
 """
 
 from __future__ import annotations
@@ -39,7 +43,9 @@ from mammon.workflows.context import (
     Deps,
     announce,
     end_cycle,
+    last_review,
     log,
+    record_review,
     session_day,
     session_facts,
     session_for,
@@ -76,9 +82,29 @@ class ReviewResult:
     briefed: bool = False
 
 
+REPOLL: Final = "REPOLL"
+
+
 async def run_review(deps: Deps, *, trigger: str = "POLL") -> ReviewResult:
-    """One review attempt at the clock's current time."""
+    """One review attempt at the clock's current time, recorded in `last_review`."""
     now = deps.clock.now_utc()
+    day = session_day(now)
+    previous = last_review(deps)
+    mute = (
+        previous.code
+        if trigger == REPOLL and previous is not None and previous.session == day
+        else None
+    )
+    code = "UNEXPECTED_ERROR"
+    try:
+        result = await _review(deps, now, mute)
+        code = result.code
+        return result
+    finally:
+        record_review(deps, at_utc=now, session=day, code=code, trigger=trigger)
+
+
+async def _review(deps: Deps, now: datetime, mute: str | None) -> ReviewResult:
     repo = deps.repo
 
     if repo.get_fact(FACT_PAUSED) == "true":
@@ -108,7 +134,8 @@ async def run_review(deps: Deps, *, trigger: str = "POLL") -> ReviewResult:
         )
     session_windows = lookup.windows
     if session_windows is None:
-        await announce(deps, OutcomeClass.SKIP, "MARKET_CLOSED", None)
+        if mute != "MARKET_CLOSED":
+            await announce(deps, OutcomeClass.SKIP, "MARKET_CLOSED", None)
         return ReviewResult("MARKET_CLOSED")
     if not in_review_window(now, session_windows, approved=False):
         return ReviewResult("OUTSIDE_SESSION_WINDOW")
@@ -120,7 +147,8 @@ async def run_review(deps: Deps, *, trigger: str = "POLL") -> ReviewResult:
         (facts.briefs_this_session >= 3, "BRIEF_LIMIT_REACHED"),
     ):
         if flag:
-            await announce(deps, OutcomeClass.SKIP, reason, None)
+            if mute != reason:
+                await announce(deps, OutcomeClass.SKIP, reason, None)
             return ReviewResult(reason)
 
     cycle = await _create_cycle(deps, now)
@@ -163,7 +191,7 @@ async def run_review(deps: Deps, *, trigger: str = "POLL") -> ReviewResult:
     for reason in CLEARING_WAITS:
         if reason not in failing:
             deps.desk.resolve(f"WAIT:{reason}")
-    return await _brief_or_end(deps, cycle, snapshot, interrogation)
+    return await _brief_or_end(deps, cycle, snapshot, interrogation, mute)
 
 
 async def _create_cycle(deps: Deps, now: datetime) -> CycleRecord | None:
@@ -195,6 +223,7 @@ async def _brief_or_end(
     cycle: CycleRecord,
     snapshot: AccountReviewSnapshot,
     interrogation: Interrogation,
+    mute: str | None = None,
 ) -> ReviewResult:
     repo = deps.repo
     report = interrogation.report
@@ -206,7 +235,12 @@ async def _brief_or_end(
         reason = report.halt_reason or "NOTHING_TO_BUY"
         repo.save_interrogation(report)
         await end_cycle(
-            deps, cycle_id, from_state=BotState.INTERROGATING, reason=reason, outcome=outcome
+            deps,
+            cycle_id,
+            from_state=BotState.INTERROGATING,
+            reason=reason,
+            outcome=outcome,
+            quiet=outcome is OutcomeClass.SKIP and reason == mute,
         )
         return ReviewResult(reason, cycle_id)
 

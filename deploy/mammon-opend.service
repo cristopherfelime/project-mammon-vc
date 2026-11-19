@@ -1,0 +1,34 @@
+# Moomoo OpenD for Mammon on the shared VM. Installed by hand: see deploy/README.md.
+# The login account comes from /home/mammon/opend/opend.env (mode 600, never in git).
+# Since OpenD 10.10 the account and password are no longer in OpenD.xml (plan X7): the
+# first start is an interactive login (deploy/README.md section 2) that OpenD remembers,
+# and every start here reuses it with -login_by_remember=1. OpenD.xml keeps the API
+# address (127.0.0.1) and the port.
+[Unit]
+Description=Moomoo OpenD for Mammon
+After=network-online.target
+Wants=network-online.target
+# A refused login must not loop: 5 tries in 15 minutes, then stop and wait for the owner.
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mammon
+Group=mammon
+WorkingDirectory=/home/mammon/opend
+EnvironmentFile=/home/mammon/opend/opend.env
+ExecStart=/home/mammon/opend/OpenD -cfg_file=/home/mammon/opend/OpenD.xml -login_account=${OPEND_LOGIN_ACCOUNT} -login_by_remember=1 -lang=en
+Environment=MALLOC_ARENA_MAX=2
+Restart=on-failure
+RestartSec=10
+# Measured on the PC: about 193 MB resident, so 200M would throttle it all the time.
+MemoryHigh=240M
+OOMScoreAdjust=-100
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

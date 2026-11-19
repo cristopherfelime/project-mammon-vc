@@ -53,6 +53,8 @@ MAMMON_APPROVAL_CUTOFF_MIN=30
 MAMMON_CARD_ENTRY_MODE=AMOUNT
 # no new brief is raised inside this window, Malaysia time
 MAMMON_QUIET_HOURS_MYT=00:30-08:00
+# minutes between review attempts inside a session: 5 to 120, or 0 for no re-poll
+MAMMON_REPOLL_MIN=15
 
 # --- operations ---
 MAMMON_DB_PATH=data/mammon.sqlite3

@@ -39,7 +39,7 @@ from mammon.ports.errors import (
     SchemaDrift,
 )
 from mammon.ports.notifier import NoticeKind
-from mammon.workflows.context import Deps, notify
+from mammon.workflows.context import FACT_LAST_BROKER_READ, Deps, notify
 
 _WEIGHT: Final = Decimal("0.000001")
 UNKNOWN_SKEW_S: Final = Decimal(9999)  # beyond G3's 60 s: an unknown clock is a wait
@@ -70,11 +70,13 @@ def classify(error: Exception) -> SnapshotFailure:
 async def take_snapshot(deps: Deps, cycle_id: str, now_utc: datetime) -> AccountReviewSnapshot:
     """A fresh snapshot of the account, or SnapshotFailure."""
     try:
-        return await _take(deps, cycle_id, now_utc)
+        snapshot = await _take(deps, cycle_id, now_utc)
     except SnapshotFailure:
         raise
     except (PortError, ValidationError, CashFormulaError) as error:
         raise classify(error) from None
+    deps.repo.set_fact(FACT_LAST_BROKER_READ, now_utc.isoformat(), now_utc)
+    return snapshot
 
 
 async def _take(deps: Deps, cycle_id: str, now_utc: datetime) -> AccountReviewSnapshot:

@@ -17,12 +17,19 @@ edit of the database cannot break them silently:
 
 Schema changes are migrations numbered by SQLite's `user_version`. A database written by
 a newer version of Mammon is refused instead of being misread.
+
+Ledger safety (second plan WP-06): only the process that holds the bot's lock migrates
+(`migrate=True`, used by `mammon run`); other commands refuse an older schema. A copy is
+taken before any migration, and once a day by the bot, with SQLite's own backup call into
+`backups/` beside the ledger (folder 700, files 600, the newest 14 kept), each copy checked
+with `PRAGMA quick_check`. `quick_check()` lets the bot refuse to start on a damaged file.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 from collections.abc import Iterator, Sequence
@@ -247,6 +254,20 @@ MIGRATIONS: Final[tuple[str, ...]] = (
     """,
 )
 SCHEMA_VERSION: Final = len(MIGRATIONS)
+BACKUPS_KEPT: Final = 14
+
+
+def daily_backup_pattern(stem: str) -> re.Pattern[str]:
+    return re.compile(re.escape(stem) + r"-[0-9]{8}\.sqlite3")
+
+
+def newest_backup_in(folder: Path, stem: str) -> Path | None:
+    """The newest daily copy of the ledger named `stem`, or None."""
+    if not folder.is_dir():
+        return None
+    pattern = daily_backup_pattern(stem)
+    found = sorted(p for p in folder.iterdir() if pattern.fullmatch(p.name))
+    return found[-1] if found else None
 
 
 def _stamp(moment: datetime) -> str:
@@ -263,11 +284,12 @@ def _from_stamp(text: str) -> datetime:
 class SqliteRepo:
     """`RepoPort` on one SQLite file. Safe to call from several threads, one call at a time."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, migrate: bool = True, backups: Path | None = None) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         fresh = not path.exists()
         self._path = path
+        self._backups = Path(backups) if backups is not None else path.parent / "backups"
         self._lock = threading.RLock()
         # Autocommit mode: every transaction below is opened and closed explicitly.
         self._db = sqlite3.connect(
@@ -279,7 +301,87 @@ class SqliteRepo:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.execute("PRAGMA foreign_keys=ON")
+        current = self.schema_version
+        if 0 < current < SCHEMA_VERSION:
+            if not migrate:
+                self._db.close()
+                raise RepoError(
+                    f"the ledger has an older schema (version {current}); stop the bot and "
+                    "start it once with this build"
+                )
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            self.backup_to(self._backups / f"{path.stem}-v{current}-{stamp}.sqlite3")
         self._migrate()
+
+    # --- safety: integrity check and backups (WP-06) ------------------------------
+
+    def quick_check(self) -> str | None:
+        """None when `PRAGMA quick_check` finds the file sound, else what it found."""
+        with self._lock:
+            rows = self._db.execute("PRAGMA quick_check").fetchall()
+        found = [str(row[0]) for row in rows]
+        return None if found == ["ok"] else "; ".join(found)[:300]
+
+    def backup_to(self, destination: Path) -> Path:
+        """A consistent copy with SQLite's backup call, checked, mode 600, folder 700."""
+        destination = Path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(destination.parent, 0o700)
+        partial = destination.with_name(destination.name + ".partial")
+        with self._lock:
+            self._db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            target = sqlite3.connect(str(partial))
+            try:
+                self._db.backup(target)
+                verdict = target.execute("PRAGMA quick_check").fetchone()
+            finally:
+                target.close()
+        os.chmod(partial, 0o600)
+        if verdict is None or verdict[0] != "ok":
+            partial.unlink(missing_ok=True)
+            raise sqlite3.DatabaseError(f"the backup copy failed its check: {verdict}")
+        os.replace(partial, destination)
+        return destination
+
+    def backup_daily(self, day: date) -> Path | None:
+        """The copy for `day`, unless it exists already; then keep the newest 14."""
+        target = self._backups / f"{self._path.stem}-{day:%Y%m%d}.sqlite3"
+        if target.exists():
+            return None
+        made = self.backup_to(target)
+        pattern = daily_backup_pattern(self._path.stem)
+        copies = sorted(p for p in self._backups.iterdir() if pattern.fullmatch(p.name))
+        for old in copies[:-BACKUPS_KEPT]:
+            old.unlink(missing_ok=True)
+        return made
+
+    def backup_latest(self) -> Path:
+        """The rolling copy, refreshed by the bot every hour; stray partial files removed."""
+        made = self.backup_to(self._backups / f"{self._path.stem}-latest.sqlite3")
+        for stray in self._backups.glob("*.partial"):
+            stray.unlink(missing_ok=True)
+        return made
+
+    def newest_backup(self) -> Path | None:
+        latest = self._backups / f"{self._path.stem}-latest.sqlite3"
+        return latest if latest.exists() else newest_backup_in(self._backups, self._path.stem)
+
+    # --- read-only helpers for `mammon report` (not part of the port) ----------------
+
+    def alerts_between(self, first_utc: datetime, last_utc: datetime) -> Sequence[AlertRecord]:
+        """Alerts first or last posted in [first_utc, last_utc), oldest first."""
+        with self._lock:
+            rows = self._db.execute("SELECT alert_json FROM alerts").fetchall()
+        records = [AlertRecord.model_validate_json(row[0]) for row in rows]
+        return sorted(
+            (
+                r
+                for r in records
+                if first_utc <= r.first_sent_utc < last_utc
+                or first_utc <= r.last_sent_utc < last_utc
+            ),
+            key=lambda r: r.first_sent_utc,
+        )
 
     # --- plumbing ---------------------------------------------------------------
 

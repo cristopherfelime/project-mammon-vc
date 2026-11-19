@@ -8,9 +8,10 @@ through `asyncio.to_thread` (plan 6.3).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Final, TypeVar
@@ -41,6 +42,8 @@ T = TypeVar("T")
 # Small facts the workflows keep in the ledger's kv table, beside the port's three.
 FACT_STANDING_HALT: Final = "standing_halt"  # a halt not tied to an open cycle (6.16)
 FACT_MICRO_DEBIT: Final = "micro_debit_carried"  # F2 rule 3: a ringgit debit was carried
+FACT_LAST_REVIEW: Final = "last_review"  # every review attempt, JSON (second plan WP-02 d)
+FACT_LAST_BROKER_READ: Final = "last_broker_read"  # the last snapshot that read the broker
 REASON_BRIEF_POSTED: Final = "BRIEF_POSTED"
 REASON_SHADOW_BRIEF: Final = "SHADOW_BRIEF_POSTED"
 REASON_ABORTED: Final = "ABORTED"
@@ -53,6 +56,10 @@ def new_token() -> str:
 
 def new_suffix() -> str:
     return secrets.token_hex(2)
+
+
+def no_host_info() -> Sequence[str]:
+    return ()
 
 
 class Calendars:
@@ -86,6 +93,8 @@ class Deps:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # False for one-off terminal runs: their notices do not count as sent for the bot.
     record_alerts: bool = True
+    # Lines about the machine (memory) for /mammon status; an adapter supplies them.
+    host_info: Callable[[], Sequence[str]] = no_host_info
     _account: AccountRef | None = None
     _memory_alerts: MemoryAlerts = field(default_factory=MemoryAlerts)
 
@@ -148,6 +157,50 @@ def session_day(moment: datetime) -> date:
 
 
 # --- what the ledger says about a session ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LastReview:
+    """The newest review attempt, kept in one fact: not every attempt creates a cycle."""
+
+    at_utc: datetime
+    session: date
+    code: str
+    attempts: int  # attempts for `session` so far
+    trigger: str
+
+
+def last_review(deps: Deps) -> LastReview | None:
+    raw = deps.repo.get_fact(FACT_LAST_REVIEW)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        return LastReview(
+            at_utc=datetime.fromisoformat(data["at_utc"]),
+            session=date.fromisoformat(data["session"]),
+            code=str(data["code"]),
+            attempts=int(data["attempts"]),
+            trigger=str(data["trigger"]),
+        )
+    except (ValueError, KeyError, TypeError):
+        log.warning("the last_review fact is unreadable; starting the count again")
+        return None
+
+
+def record_review(deps: Deps, *, at_utc: datetime, session: date, code: str, trigger: str) -> None:
+    previous = last_review(deps)
+    attempts = previous.attempts + 1 if previous and previous.session == session else 1
+    value = json.dumps(
+        {
+            "at_utc": at_utc.isoformat(),
+            "session": session.isoformat(),
+            "code": code,
+            "attempts": attempts,
+            "trigger": trigger,
+        }
+    )
+    deps.repo.set_fact(FACT_LAST_REVIEW, value, at_utc)
 
 
 def briefed(deps: Deps, cycle: CycleRecord) -> bool:
@@ -266,8 +319,11 @@ async def end_cycle(
     reason: str,
     outcome: OutcomeClass,
     lines: tuple[str, ...] = (),
+    quiet: bool = False,
 ) -> None:
-    """End a cycle as a skip or wait (IDLE) or a halt (HALTED_RISK_GUARD), and say so."""
+    """End a cycle as a skip or wait (IDLE) or a halt (HALTED_RISK_GUARD), and say so.
+
+    `quiet` leaves out the message (a re-poll that ended as the attempt before it)."""
     target = BotState.HALTED_RISK_GUARD if outcome is OutcomeClass.HALT else BotState.IDLE
     deps.repo.transition(
         cycle_id,
@@ -278,7 +334,8 @@ async def end_cycle(
         at_utc=deps.clock.now_utc(),
         outcome_class=outcome,
     )
-    await announce(deps, outcome, reason, cycle_id, lines)
+    if not quiet:
+        await announce(deps, outcome, reason, cycle_id, lines)
 
 
 async def announce(

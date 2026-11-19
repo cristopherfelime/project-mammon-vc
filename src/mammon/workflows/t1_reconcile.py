@@ -20,6 +20,8 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Final
 
+from pydantic import ValidationError
+
 from mammon.domain.calendar import expected_sweep_date, sweep_overdue, to_malaysia
 from mammon.domain.cash import CashFormulaError, choose_fx, observe_settlement
 from mammon.domain.contracts import BotState, OutcomeClass, T1Observation, T1SweepAuditRecord
@@ -27,6 +29,7 @@ from mammon.domain.gates import interest_entry_halts
 from mammon.ports.broker import CashFlow
 from mammon.ports.errors import PortError
 from mammon.ports.notifier import NoticeKind
+from mammon.ports.repo import CycleRecord
 from mammon.workflows.context import (
     FACT_MICRO_DEBIT,
     Deps,
@@ -57,10 +60,18 @@ async def morning_check(deps: Deps) -> str:
     if cycle is None or cycle.state is not BotState.AWAITING_T1_FX_SWEEP:
         await retry_outstanding_fees(deps)
         return "NO_SWEEP_PENDING"
-    now = deps.clock.now_utc()
     if fees_outstanding(deps, cycle.cycle_id):
         await audit_fees(deps, cycle)  # fees not ready at fill time (6.13 step 10)
     await retry_outstanding_fees(deps, excluding=cycle.cycle_id)
+    return await check_settlement(deps, cycle)
+
+
+async def check_settlement(deps: Deps, cycle: CycleRecord) -> str:
+    """Read the balances once and record what the sweep has done (one T1 audit record).
+
+    Called by the 09:05 job and, when due, from the minute job (second plan WP-02 b).
+    """
+    now = deps.clock.now_utc()
     try:
         account = await deps.account()
         cash = await deps.call(deps.broker.cash_state, account)
@@ -70,16 +81,17 @@ async def morning_check(deps: Deps) -> str:
             cash.total_assets_myr,
             None if reference is None else reference.usdmyr,
         ).rate
-    except (PortError, CashFormulaError) as error:
+    except (PortError, CashFormulaError, ValidationError) as error:
         log.warning("settlement check could not read the account: %s", error)
         await notify(
             deps,
             NoticeKind.WAIT,
             "SETTLEMENT_UNREADABLE",
             f"The settlement check for cycle {cycle.cycle_id} could not read the account",
-            ("I try again on the next weekday morning.",),
+            ("I try again in a little while.",),
         )
         return "UNREADABLE"
+    deps.desk.resolve("SETTLEMENT_UNREADABLE")  # the next failure is news again
     calendar = deps.calendars.get(cycle.session_date_et)
     expected = expected_sweep_date(cycle.session_date_et, calendar)
     today = to_malaysia(now).date()
@@ -121,7 +133,7 @@ async def morning_check(deps: Deps) -> str:
             NoticeKind.TOPUP,
             f"TOPUP:SWEEP:{cycle.cycle_id}",
             f"Top up RM {check.fpx_topup_required_myr} by FPX",
-            ("Your ringgit did not cover the purchase. I check again each weekday morning.",),
+            ("Your ringgit did not cover the purchase. I check again every hour.",),
         )
     elif observation is T1Observation.OVERDUE:
         await end_cycle(
@@ -136,34 +148,41 @@ async def morning_check(deps: Deps) -> str:
 
 
 FACT_INTEREST_READ: Final = "interest_read_through"
+FACT_INTEREST_TRIED: Final = "interest_tried"  # the last failed read, for the retry delay
 INTEREST_LOOKBACK_DAYS: Final = 10
 
 
-async def check_interest(deps: Deps) -> None:
+async def check_interest(deps: Deps, *, through: date | None = None) -> bool:
     """F2 rule 5: an interest entry in any cash-flow day not read yet (Malaysian dates).
 
     Every day from the last one read up to yesterday is read, so Fridays, Saturdays and
-    mornings the bot was down are not skipped (review M5/M6).
+    mornings the bot was down are not skipped (review M5/M6). False when the broker could
+    not be read; the time of that failure is kept for the retry delay (WP-02 c).
     """
     now = deps.clock.now_utc()
-    yesterday = to_malaysia(now).date() - timedelta(days=1)
+    yesterday = to_malaysia(now).date() - timedelta(days=1) if through is None else through
     last = deps.repo.get_fact(FACT_INTEREST_READ)
     first = yesterday - timedelta(days=INTEREST_LOOKBACK_DAYS - 1)
     if last:
-        first = max(first, date.fromisoformat(last) + timedelta(days=1))
+        try:
+            first = max(first, date.fromisoformat(last) + timedelta(days=1))
+        except ValueError:
+            log.warning("interest_read_through is unreadable; reading the look-back again")
     day = first
     while day <= yesterday:
         try:
             account = await deps.account()
             flows = await deps.call(deps.broker.cash_flows, account, day)
-        except PortError as error:
+        except (PortError, ValidationError) as error:
             log.warning("cash flows of %s not read: %s", day, error)
-            return  # read again next morning from this day
+            deps.repo.set_fact(FACT_INTEREST_TRIED, now.isoformat(), now)
+            return False  # read again later from this day
         halted = await _interest_in(deps, day, flows)
         deps.repo.set_fact(FACT_INTEREST_READ, day.isoformat(), now)
         if halted:
-            return
+            return True
         day += timedelta(days=1)
+    return True
 
 
 async def _interest_in(deps: Deps, day: date, flows: Sequence[CashFlow]) -> bool:

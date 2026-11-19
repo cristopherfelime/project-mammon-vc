@@ -7,6 +7,10 @@ is also reported to `#alerts`.
 Approve (6.13 step 1) re-runs the plan and every gate on fresh data. If a gate fails,
 the set of legs changes, a leg moves by more than USD 1.00, or (quantity cards) an ask
 moves more than 1%, the brief is superseded and a new one raised, at most three a day.
+A failure that only means "could not check right now" (the broker unreadable, a quote
+momentarily stale, the market state or the clock not right yet) keeps the brief: the
+press is answered privately, nothing is recorded, and Approve can be pressed again
+(second plan WP-03). Nothing is ever approved without a re-check that passed.
 Otherwise, in this order: the decision, the intents (A14), the transition, then the card.
 On the API channel Approve only offers the Confirm step; Confirm re-checks again,
 records the decision and the intents, and sends the orders.
@@ -14,10 +18,13 @@ records the decision and the intents, and sends the orders.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Final
 
+from mammon import __version__
+from mammon.domain.calendar import expected_sweep_date, to_malaysia
 from mammon.domain.contracts import (
     TARGET_WEIGHTS,
     TRADE_UNIVERSE,
@@ -29,7 +36,7 @@ from mammon.domain.contracts import (
     Stage,
     intents_from_report,
 )
-from mammon.domain.gates import build_report, evaluate_gates
+from mammon.domain.gates import GateFailure, build_report, evaluate_gates
 from mammon.domain.optimizer import min_leg_usd
 from mammon.ports.errors import PortError
 from mammon.ports.interactions import (
@@ -48,11 +55,13 @@ from mammon.ports.repo import (
     StoredInterrogation,
 )
 from mammon.workflows.context import (
+    FACT_LAST_BROKER_READ,
     FACT_STANDING_HALT,
     REASON_ABORTED,
     Deps,
     announce,
     close,
+    last_review,
     log,
     notify,
     raise_standing_halt,
@@ -70,6 +79,43 @@ from mammon.workflows.snapshot import SnapshotFailure, take_snapshot
 
 MAX_LEG_MOVE_USD: Final = Decimal("1.00")
 MAX_ASK_MOVE: Final = Decimal("0.01")
+# Re-check failures that mean "could not check right now" (WP-03): the brief is kept.
+TRANSIENT_SNAPSHOT_REASONS: Final = frozenset(
+    {"OPEND_UNAVAILABLE", "QUOTES_UNAVAILABLE", "SNAPSHOT_UNAVAILABLE"}
+)
+TRANSIENT_GATE_REASONS: Final = frozenset(
+    {
+        "QUOTE_STALE",
+        "QUOTE_NO_BID",
+        "QUOTE_CROSSED",
+        "QUOTE_SPREAD_TOO_WIDE",
+        "MARKET_NOT_LIVE",
+        "CLOCK_SKEW",
+    }
+)
+
+
+@dataclass(frozen=True)
+class RecheckProblem:
+    """Why a re-check did not pass. `transient`: try again; the brief stands."""
+
+    text: str
+    transient: bool = False
+
+
+def _only_transient(failures: tuple[GateFailure, ...] | list[GateFailure]) -> bool:
+    return bool(failures) and all(
+        f.reason in TRANSIENT_GATE_REASONS and f.outcome is OutcomeClass.WAIT for f in failures
+    )
+
+
+def transient_reply(problem: RecheckProblem) -> InteractionReply:
+    return reply(
+        f"I could not re-check just now ({problem.text}). Nothing was changed. "
+        "Press the button again in a minute."
+    )
+
+
 HELP: Final = (
     "/mammon status: what I am doing now\n"
     "/mammon review: run a review now\n"
@@ -151,7 +197,9 @@ class Interactions:
         assert stored is not None  # checked by check_press
         problem = await recheck(deps, cycle, stored, now)
         if problem is not None:
-            return await self._supersede(deps, cycle, problem)
+            if problem.transient:
+                return transient_reply(problem)
+            return await self._supersede(deps, cycle, problem.text)
         if cycle.exec_channel is ExecChannel.API:
             total = stored.report.total_notional_usd
             legs = len(stored.report.orders)
@@ -165,7 +213,9 @@ class Interactions:
         assert stored is not None
         problem = await recheck(deps, cycle, stored, now)
         if problem is not None:
-            return await self._supersede(deps, cycle, problem)
+            if problem.transient:
+                return transient_reply(problem)
+            return await self._supersede(deps, cycle, problem.text)
         try:
             await remember_baseline(deps, cycle.cycle_id)
         except PortError:
@@ -316,7 +366,7 @@ class Interactions:
             result = await run_review(deps, trigger="COMMAND")
             return reply(f"Review: {result.code}.")
         if request.name is CommandName.STATUS:
-            return reply(status_text(deps))
+            return reply(await live_status_text(deps))
         if request.name is CommandName.CYCLE:
             return reply(cycle_text(deps, request.argument or ""))
         return reply(await positions_text(deps))
@@ -324,37 +374,52 @@ class Interactions:
 
 async def recheck(
     deps: Deps, cycle: CycleRecord, stored: StoredInterrogation, now: datetime
-) -> str | None:
-    """6.13 step 1: None when the fresh plan still matches the approved one."""
+) -> RecheckProblem | None:
+    """6.13 step 1: None when the fresh plan still matches the approved one.
+
+    A problem is `transient` only when the account or the broker could not be read, or
+    when every failing gate is one of TRANSIENT_GATE_REASONS (a wait). Anything else
+    means the plan no longer holds, and the caller supersedes the brief.
+    """
     old = stored.report
     try:
         snapshot = await take_snapshot(deps, cycle.cycle_id, now)
         lookup = await session_for(deps, session_day(now))
     except SnapshotFailure as failure:
-        return f"the re-check could not read the account ({failure.reason})"
+        return RecheckProblem(
+            f"the re-check could not read the account ({failure.reason})",
+            transient=failure.reason in TRANSIENT_SNAPSHOT_REASONS,
+        )
     except PortError:
-        return "the re-check could not read the broker"
+        return RecheckProblem("the re-check could not read the broker", transient=True)
     if lookup.windows is None:
-        return "the market is closed"
+        return RecheckProblem("the market is closed")
     deps.repo.save_snapshot(snapshot)
     facts = session_facts(deps, cycle.session_date_et, excluding=cycle.cycle_id, now_utc=now)
-    fresh = build_report(
+    interrogation = build_report(
         snapshot,
         channel=cycle.exec_channel,
         session_windows=lookup.windows,
         now_utc=now,
         limits=deps.limits,
         facts=facts,
-    ).report
+    )
+    fresh = interrogation.report
     if not fresh.is_actionable:
-        return f"a check failed on fresh data ({fresh.halt_reason})"
+        return RecheckProblem(
+            f"a check failed on fresh data ({fresh.halt_reason})",
+            # Transient only when the plan itself still has legs (money review MINOR).
+            transient=bool(fresh.orders) and _only_transient(interrogation.gates.failures),
+        )
     moved = plan_moved(old, fresh, deps.settings.card_entry_mode)
     if moved is not None:
-        return moved
+        return RecheckProblem(moved)
     fresh_asks = {p.code: p.ask_price for p in snapshot.positions}
     for leg in old.orders:
         if leg.target_notional_usd < min_leg_usd(fresh_asks[leg.code], leg.qty_decimals):
-            return f"the {leg.code.split('.')[1]} leg is now below its minimum order"
+            return RecheckProblem(
+                f"the {leg.code.split('.')[1]} leg is now below its minimum order"
+            )
     # The approved legs themselves, not only the fresh plan, must pass the gates on fresh
     # data: zero leverage (G2: legs plus fees within the cash), the reserve (G9), friction
     # (G5), session and quotes.
@@ -379,8 +444,11 @@ async def recheck(
     if not approved.all_passed:
         first = approved.failures[0]
         if first.gate in ("G2", "G9"):
-            return f"the approved amounts no longer fit your cash ({first.reason})"
-        return f"a check failed on the approved amounts ({first.reason})"
+            return RecheckProblem(f"the approved amounts no longer fit your cash ({first.reason})")
+        return RecheckProblem(
+            f"a check failed on the approved amounts ({first.reason})",
+            transient=_only_transient(approved.failures),
+        )
     return None
 
 
@@ -466,9 +534,26 @@ async def resume(deps: Deps, now: datetime) -> str:
     return "Resumed." + (f" The standing halt ({cleared}) is cleared." if cleared else "")
 
 
+def _myt(moment: datetime) -> str:
+    return f"{to_malaysia(moment):%Y-%m-%d %H:%M} MYT"
+
+
+def _next_deadline(deps: Deps, cycle: CycleRecord) -> str | None:
+    stored = deps.repo.get_interrogation(cycle.cycle_id)
+    if cycle.state is BotState.AWAITING_APPROVAL and stored is not None:
+        return f"approve by {_myt(stored.report.approve_by_utc)}"
+    if cycle.state is BotState.AWAITING_MANUAL_FILL and stored is not None:
+        return f"place the orders by {_myt(stored.report.execute_by_utc)}"
+    if cycle.state is BotState.AWAITING_T1_FX_SWEEP:
+        calendar = deps.calendars.get(cycle.session_date_et)
+        return f"conversion expected {expected_sweep_date(cycle.session_date_et, calendar)}"
+    return None
+
+
 def status_text(deps: Deps) -> str:
+    """From the ledger only (the terminal's `mammon status`, and the start of Discord's)."""
     repo = deps.repo
-    lines = [f"Stage {deps.settings.stage.value}."]
+    lines = [f"Stage {deps.settings.stage.value}. Mammon {__version__}."]
     if repo.get_fact(FACT_PAUSED) == "true":
         lines.append("Paused.")
     if halted := standing_halt(deps):
@@ -477,8 +562,36 @@ def status_text(deps: Deps) -> str:
     if cycle is None:
         lines.append("No cycle is open.")
     else:
-        lines.append(f"Cycle {cycle.cycle_id} is {cycle.state.value}.")
-    return " ".join(lines)
+        line = f"Cycle {cycle.cycle_id} is {cycle.state.value} since {_myt(cycle.updated_at_utc)}."
+        deadline = _next_deadline(deps, cycle)
+        lines.append(f"{line} Next: {deadline}." if deadline else line)
+    review = last_review(deps)
+    if review is None:
+        lines.append("No review attempt recorded yet.")
+    else:
+        lines.append(
+            f"Last review: {_myt(review.at_utc)}, {review.code} "
+            f"(attempt {review.attempts} of session {review.session}, {review.trigger})."
+        )
+    read = repo.get_fact(FACT_LAST_BROKER_READ)
+    lines.append(
+        f"Last broker read: {_myt(datetime.fromisoformat(read))}."
+        if read
+        else "Last broker read: none yet."
+    )
+    return "\n".join(lines)
+
+
+async def live_status_text(deps: Deps) -> str:
+    """Discord's `/mammon status`: the ledger's view, OpenD now, and the host's memory."""
+    lines = [status_text(deps)]
+    health = await deps.call(deps.broker.health)
+    lines.append(
+        f"OpenD: {'reachable' if health.reachable else 'not reachable'}, "
+        f"logged in: {'yes' if health.usable else 'no'} ({health.program_status})."
+    )
+    lines.extend(deps.host_info())
+    return "\n".join(lines)
 
 
 def cycle_text(deps: Deps, cycle_id: str) -> str:
@@ -560,7 +673,9 @@ async def terminal_approve(deps: Deps, cycle_id: str) -> str:
             return "The approval deadline has passed. Nothing was changed."
         problem = await recheck(deps, cycle, stored, now)
         if problem is not None:
-            return f"Not approved: {problem}. Nothing was bought."
+            if problem.transient:
+                return transient_reply(problem).text
+            return f"Not approved: {problem.text}. Nothing was bought."
         answer = await approve_manual(
             deps, cycle, stored, approver, now, reason="APPROVED_TERMINAL"
         )

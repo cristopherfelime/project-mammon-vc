@@ -7,9 +7,13 @@ event loop. Cron triggers carry their own time zone, so daylight saving needs no
 - the settlement and interest check at 09:05 Malaysia time, Monday to Friday;
 - the minute tick: deadlines, reminders, the fill watch.
 
-At start: an exclusive lock on `data/mammon.lock` (a second process exits, E22), restart
-recovery, then a catch-up review if today's poll was missed (the review itself skips
-outside the window and during quiet hours).
+At start: an exclusive lock on `data/mammon.lock` (a second process exits, E22), an
+integrity check of the ledger (`PRAGMA quick_check`; the bot refuses to start on a damaged
+file and names the newest backup), restart recovery, one tick (a brief left open from last
+night expires before anything else), then whatever is due (second plan WP-02).
+
+The minute job runs the timers, then the due checks (settlement, interest, review,
+status line), and takes the day's ledger backup once per Malaysian day (WP-06).
 
 Stage decides the broker: DEV uses the simulated `FakeBroker`; every other stage the real
 `OpenDGateway`, which reads the ledger before it sends anything.
@@ -21,6 +25,7 @@ import asyncio
 import contextlib
 import fcntl
 import logging
+import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -31,16 +36,19 @@ from mammon.adapters.discord_bot.client import MammonBot
 from mammon.adapters.discord_bot.fake_notifier import RecordingNotifier
 from mammon.adapters.fake_broker import FakeBroker
 from mammon.adapters.fx_oracle import BnmFxOracle
+from mammon.adapters.host_stats import memory_lines
 from mammon.adapters.opend_gateway import OpenDGateway
-from mammon.adapters.persistence import SqliteRepo
+from mammon.adapters.persistence import SqliteRepo, newest_backup_in
 from mammon.config.settings import Settings
+from mammon.domain.calendar import to_malaysia
 from mammon.domain.contracts import BotState, OutcomeClass, Stage
 from mammon.ports.broker import BrokerPort
+from mammon.ports.errors import RepoError
 from mammon.ports.notifier import NotifierPort
 from mammon.workflows.context import FACT_STANDING_HALT, Deps, announce, briefed, session_day
+from mammon.workflows.due import interest_due, review_due, run_due, settlement_due
 from mammon.workflows.interactions import Interactions
 from mammon.workflows.recovery import recover
-from mammon.workflows.review import run_review
 from mammon.workflows.t1_reconcile import morning_check
 from mammon.workflows.timers import tick
 
@@ -107,10 +115,19 @@ class App:
     repo: SqliteRepo
 
 
-def build_app(settings: Settings, *, use_discord: bool = True) -> App:
-    """Wire the ports for `settings`. Opens the ledger; touches nothing else yet."""
+def backups_folder(settings: Settings) -> Path:
+    return ledger_path(settings).parent / "backups"
+
+
+def build_app(settings: Settings, *, use_discord: bool = True, migrate: bool = True) -> App:
+    """Wire the ports for `settings`. Opens the ledger; touches nothing else yet.
+
+    Only `mammon run` (which holds the process lock) migrates the ledger; the other
+    commands pass `migrate=False` and refuse an older schema (WP-06).
+    """
     clock = SystemClock()
-    repo = SqliteRepo(ledger_path(settings))
+    path = ledger_path(settings)
+    repo = SqliteRepo(path, migrate=migrate, backups=path.parent / "backups")
     broker: BrokerPort
     if settings.stage is Stage.DEV:
         broker = FakeBroker(now_utc=clock.now_utc)
@@ -131,6 +148,7 @@ def build_app(settings: Settings, *, use_discord: bool = True) -> App:
         notifier=notifier,
         fx=BnmFxOracle(),
         clock=clock,
+        host_info=memory_lines,
     )
     interactions.deps = deps
     return App(deps=deps, interactions=interactions, bot=bot, repo=repo)
@@ -191,18 +209,64 @@ async def _release_after_error(deps: Deps, name: str, error: Exception) -> None:
 
 
 async def catch_up(deps: Deps) -> Any:
-    """The review at start, unless today's session already had a brief (6.17).
+    """At start, after recovery and one tick: whatever is due (6.17, second plan WP-02).
 
-    A review that ended without a brief (a failed post, a restart mid-review, a wait)
-    does not use up the day (Phase 5 review M4); the review's own checks still apply.
+    A settlement or interest read missed while the host was off runs now; then the
+    review, unless today's session already had a brief. A review that ended without a
+    brief (a failed post, a restart mid-review, a wait) does not use up the day (Phase 5
+    review M4); the review's own checks still apply.
     """
+    await settlement_due(deps)
+    await interest_due(deps)
     day = session_day(deps.clock.now_utc())
     if any(briefed(deps, cycle) for cycle in deps.repo.cycles_for_session(day)):
         return "ALREADY_BRIEFED_TODAY"
-    return await run_review(deps, trigger="CATCH_UP")
+    return await review_due(deps, first_trigger="CATCH_UP", at_start=True)
 
 
-def schedule(deps: Deps) -> Any:
+async def poll(deps: Deps) -> Any:
+    """The 09:40 New York job: the session's first review, under the same rules."""
+    return await review_due(deps, first_trigger="POLL")
+
+
+async def minute(deps: Deps) -> str:
+    """The minute job: the timers, then whatever is due."""
+    timers = await tick(deps)
+    due = await run_due(deps)
+    return f"{timers}; {due}" if due else timers
+
+
+async def daily_backup(deps: Deps, repo: SqliteRepo) -> Path | None:
+    """The day's ledger copy, once per Malaysian day, and an hourly rolling `-latest` copy
+    (WP-06). A failure is logged only.
+
+    It runs on the event loop under the workflow lock: the ledger's connection belongs to
+    the loop's thread, and no workflow step is half-written while it is copied.
+    """
+    day = to_malaysia(deps.clock.now_utc()).date()
+    async with deps.lock:
+        try:
+            made = repo.backup_daily(day)
+            repo.backup_latest()
+        except (OSError, sqlite3.Error) as error:
+            log.error("ledger backup failed: %s", error)
+            return None
+    if made is not None:
+        log.info("ledger backup: %s", made)
+    return made
+
+
+def _log_loop_error(loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+    """Unhandled asyncio errors go to the log (its filters blank button tokens).
+
+    Only the message and the exception are logged, never the task's repr: discord.py
+    names tasks after button ids.
+    """
+    error = context.get("exception")
+    log.error("asyncio: %s", context.get("message", "unhandled error"), exc_info=error)
+
+
+def schedule(deps: Deps, repo: SqliteRepo | None = None) -> Any:
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from apscheduler.triggers.cron import CronTrigger
     from apscheduler.triggers.interval import IntervalTrigger
@@ -211,7 +275,7 @@ def schedule(deps: Deps) -> Any:
     scheduler.add_job(
         guarded,
         CronTrigger(day_of_week="mon-fri", hour=9, minute=40, timezone="America/New_York"),
-        args=(deps, "daily poll", run_review),
+        args=(deps, "daily poll", poll),
         id="daily_poll",
         coalesce=True,
         max_instances=1,
@@ -229,11 +293,21 @@ def schedule(deps: Deps) -> Any:
     scheduler.add_job(
         guarded,
         IntervalTrigger(seconds=60),
-        args=(deps, "tick", tick),
+        args=(deps, "tick", minute),
         id="tick",
         coalesce=True,
         max_instances=1,
     )
+    if repo is not None:
+        scheduler.add_job(
+            daily_backup,
+            IntervalTrigger(hours=1),
+            args=(deps, repo),
+            id="backup",
+            coalesce=True,
+            max_instances=1,
+            next_run_time=datetime.now(UTC),
+        )
     return scheduler
 
 
@@ -292,10 +366,30 @@ async def run(settings: Settings) -> int:
     except AlreadyRunning as error:
         log.error("%s", error)
         return 3
-    app = build_app(settings)
+    try:
+        app = build_app(settings)
+    except (sqlite3.DatabaseError, RepoError) as error:
+        path = ledger_path(settings)
+        log.error(
+            "the ledger cannot be opened (%s); not starting. Newest backup: %s",
+            error,
+            newest_backup_in(path.parent / "backups", path.stem) or "none",
+        )
+        handle.close()
+        return 4
     connection: asyncio.Task[None] | None = None
+    asyncio.get_running_loop().set_exception_handler(_log_loop_error)
     try:
         deps = app.deps
+        problem = app.repo.quick_check()
+        if problem is not None:
+            newest = app.repo.newest_backup()
+            log.error(
+                "the ledger failed its integrity check (%s); not starting. Newest backup: %s",
+                problem,
+                newest or "none",
+            )
+            return 4
         if app.bot is not None:
             token = settings.discord_bot_token
             assert token is not None
@@ -307,8 +401,9 @@ async def run(settings: Settings) -> int:
         else:
             log.warning("Discord is not configured: messages are only logged (stage DEV)")
         await guarded(deps, "recovery", recover)
+        await guarded(deps, "tick", tick)  # a stale brief expires before the catch-up
         await guarded(deps, "catch-up", catch_up)
-        scheduler = schedule(deps)
+        scheduler = schedule(deps, app.repo)
         scheduler.start()
         try:
             await (connection if connection is not None else asyncio.Event().wait())
@@ -321,6 +416,11 @@ async def run(settings: Settings) -> int:
             await app.bot.close()
         if connection is not None:
             connection.cancel()
+        for port in (app.deps.broker, app.deps.fx):
+            closer = getattr(port, "close", None)
+            if callable(closer):
+                with contextlib.suppress(Exception):
+                    closer()
         app.repo.close()
         with contextlib.suppress(OSError):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)

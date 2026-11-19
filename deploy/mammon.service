@@ -1,0 +1,38 @@
+# Mammon on the shared VM (owner's notice of 2026-11-19). Installed by hand: see deploy/README.md.
+# Never edit, stop or reload anything of Victoria's; this file is Mammon's own.
+[Unit]
+Description=Mammon, the buy-only DCA bot
+After=network-online.target mammon-opend.service
+Wants=network-online.target mammon-opend.service
+# A broken setting or login must not restart for ever: 5 tries in 15 minutes, then stop.
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=mammon
+Group=mammon
+WorkingDirectory=/home/mammon/mammon
+# The venv's Python directly: the `uv run` wrapper costs about 24 MB on a tight VM.
+ExecStart=/home/mammon/mammon/.venv/bin/python -m mammon run
+Environment=MALLOC_ARENA_MAX=2
+Environment=PYTHONUNBUFFERED=1
+# The log goes to the journal: journalctl -u mammon (the bot writes no file under systemd).
+# SIGINT is Ctrl-C: the bot closes Discord, OpenD's connections and the ledger cleanly.
+KillSignal=SIGINT
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=10
+# 2: a setting is wrong; 3: another Mammon holds the lock; 4: the ledger is damaged.
+# None of these clears by itself, so systemd does not retry them.
+RestartPreventExitStatus=2 3 4
+# Memory (owner's notice): pushed to swap and slowed above this, never killed by a cap.
+MemoryHigh=220M
+OOMScoreAdjust=-100
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

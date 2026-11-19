@@ -13,6 +13,8 @@ GEMINI.md
 # secrets and keys (never commit; agents never read these)
 .env.*
 !.env.example
+*.env
+!*.env.example
 *.pem
 
 # runtime data: live ledger, logs, probe output (holds account figures)
