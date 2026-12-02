@@ -137,3 +137,24 @@ def test_a_refusal_is_reported_once() -> None:
         fake.place_market_buy(fake.account, api_intents()[0])
     assert caught.value.fractional_related
     fake.place_market_buy(fake.account, api_intents()[1])  # the next one goes through
+
+
+@pytest.mark.parametrize("stage", [Stage.SHADOW, Stage.LIVE_MANUAL, Stage.LIVE_API])
+def test_rehearse_helpers_require_stage_dev(stage: Stage) -> None:
+    fake = broker(stage=stage, armed=True)
+    with pytest.raises(StageError):
+        fake.rehearse_fill("20261203-7c1e", api_intents())
+    with pytest.raises(StageError):
+        fake.rehearse_sweep("20261203-7c1e")
+
+
+def test_rehearse_fill_and_sweep_are_idempotent_per_cycle() -> None:
+    fake = broker(stage=Stage.DEV)
+    intents = api_intents()
+    assert fake.rehearse_fill("20261203-7c1e", intents) is True
+    assert fake.rehearse_fill("20261203-7c1e", intents) is False
+    assert len(fake.orders) == len(intents)
+    assert fake.cash_state(fake.account).us_cash < 0
+    assert fake.rehearse_sweep("20261203-7c1e") is True
+    assert fake.rehearse_sweep("20261203-7c1e") is False
+    assert fake.cash_state(fake.account).us_cash == 0

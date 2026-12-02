@@ -28,9 +28,9 @@ import logging
 import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Final
 
 from mammon.adapters.discord_bot.client import MammonBot
 from mammon.adapters.discord_bot.fake_notifier import RecordingNotifier
@@ -44,15 +44,27 @@ from mammon.domain.calendar import to_malaysia
 from mammon.domain.contracts import BotState, OutcomeClass, Stage
 from mammon.ports.broker import BrokerPort
 from mammon.ports.errors import RepoError
+from mammon.ports.fx import ReferenceRate
 from mammon.ports.notifier import NotifierPort
 from mammon.workflows.context import FACT_STANDING_HALT, Deps, announce, briefed, session_day
 from mammon.workflows.due import interest_due, review_due, run_due, settlement_due
+from mammon.workflows.execute_manual import audit_fees, fees_outstanding
 from mammon.workflows.interactions import Interactions
 from mammon.workflows.recovery import recover
-from mammon.workflows.t1_reconcile import morning_check
+from mammon.workflows.t1_reconcile import check_settlement, morning_check
 from mammon.workflows.timers import tick
 
 log = logging.getLogger("mammon.app")
+
+REHEARSE_FILL_DELAY: Final = timedelta(minutes=1)
+REHEARSE_SWEEP_DELAY: Final = timedelta(minutes=1)
+
+
+class _RehearseFx:
+    """DEV rehearsal FX port: leaves pricing to FakeBroker without live BNM drift checks."""
+
+    def reference_usdmyr(self) -> ReferenceRate | None:
+        return None
 
 
 class AlreadyRunning(RuntimeError):
@@ -236,6 +248,38 @@ async def minute(deps: Deps) -> str:
     return f"{timers}; {due}" if due else timers
 
 
+async def rehearse_step(deps: Deps, broker: FakeBroker) -> str:
+    """DEV-only rehearsal helper (WP-09): fill approved legs 1 min after card, sweep 1 min later."""
+    if deps.settings.stage is not Stage.DEV:
+        raise ValueError("rehearse mode is only allowed at stage DEV")
+    cycle = deps.repo.open_cycle()
+    if cycle is None or cycle.stage is not Stage.DEV:
+        return ""
+    now = deps.clock.now_utc()
+    if cycle.state is BotState.AWAITING_MANUAL_FILL:
+        card = deps.repo.get_order_card(cycle.cycle_id)
+        if card is not None and now - card.posted_at_utc >= REHEARSE_FILL_DELAY:
+            intents = [t.intent for t in deps.repo.intents(cycle.cycle_id)]
+            if broker.rehearse_fill(cycle.cycle_id, intents):
+                log.info("DEV rehearse: simulated fills placed for cycle %s", cycle.cycle_id)
+                return "rehearse FILLED"
+    elif (
+        cycle.state is BotState.AWAITING_T1_FX_SWEEP
+        and now - cycle.updated_at_utc >= REHEARSE_SWEEP_DELAY
+        and broker.rehearse_sweep(cycle.cycle_id)
+    ):
+        if fees_outstanding(deps, cycle.cycle_id):
+            await audit_fees(deps, cycle)
+        result = await check_settlement(deps, cycle)
+        log.info(
+            "DEV rehearse: simulated sweep settled for cycle %s (%s)",
+            cycle.cycle_id,
+            result,
+        )
+        return f"rehearse SWEEP {result}"
+    return ""
+
+
 async def daily_backup(deps: Deps, repo: SqliteRepo) -> Path | None:
     """The day's ledger copy, once per Malaysian day, and an hourly rolling `-latest` copy
     (WP-06). A failure is logged only.
@@ -266,7 +310,11 @@ def _log_loop_error(loop: asyncio.AbstractEventLoop, context: dict[str, Any]) ->
     log.error("asyncio: %s", context.get("message", "unhandled error"), exc_info=error)
 
 
-def schedule(deps: Deps, repo: SqliteRepo | None = None) -> Any:
+def schedule(deps: Deps, repo: SqliteRepo | None = None, *, rehearse: bool = False) -> Any:
+    if rehearse and (
+        deps.settings.stage is not Stage.DEV or not isinstance(deps.broker, FakeBroker)
+    ):
+        raise ValueError("rehearse mode is only allowed at stage DEV")
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from apscheduler.triggers.cron import CronTrigger
     from apscheduler.triggers.interval import IntervalTrigger
@@ -290,10 +338,22 @@ def schedule(deps: Deps, repo: SqliteRepo | None = None) -> Any:
         max_instances=1,
         misfire_grace_time=3600,
     )
+    if rehearse:
+        broker = deps.broker
+        assert isinstance(broker, FakeBroker)
+
+        async def rehearse_minute(d: Deps) -> str:
+            base = await minute(d)
+            extra = await rehearse_step(d, broker)
+            return f"{base}; {extra}" if extra else base
+
+        tick_job: Callable[[Deps], Awaitable[str]] = rehearse_minute
+    else:
+        tick_job = minute
     scheduler.add_job(
         guarded,
         IntervalTrigger(seconds=60),
-        args=(deps, "tick", minute),
+        args=(deps, "tick", tick_job),
         id="tick",
         coalesce=True,
         max_instances=1,
@@ -359,8 +419,10 @@ async def keep_discord_connected(bot: MammonBot, token: str) -> None:
             await asyncio.sleep(DISCORD_RETRY_S)
 
 
-async def run(settings: Settings) -> int:
+async def run(settings: Settings, *, rehearse: bool = False) -> int:
     """`mammon run`: the bot until stopped. Returns a process exit code."""
+    if rehearse and settings.stage is not Stage.DEV:
+        raise ValueError("rehearse mode is only allowed at stage DEV")
     try:
         handle = acquire_lock(lock_path(settings))
     except AlreadyRunning as error:
@@ -381,6 +443,12 @@ async def run(settings: Settings) -> int:
     asyncio.get_running_loop().set_exception_handler(_log_loop_error)
     try:
         deps = app.deps
+        if rehearse:
+            closer = getattr(deps.fx, "close", None)
+            if callable(closer):
+                with contextlib.suppress(Exception):
+                    closer()
+            deps.fx = _RehearseFx()
         problem = app.repo.quick_check()
         if problem is not None:
             newest = app.repo.newest_backup()
@@ -403,7 +471,7 @@ async def run(settings: Settings) -> int:
         await guarded(deps, "recovery", recover)
         await guarded(deps, "tick", tick)  # a stale brief expires before the catch-up
         await guarded(deps, "catch-up", catch_up)
-        scheduler = schedule(deps, app.repo)
+        scheduler = schedule(deps, app.repo, rehearse=rehearse)
         scheduler.start()
         try:
             await (connection if connection is not None else asyncio.Event().wait())

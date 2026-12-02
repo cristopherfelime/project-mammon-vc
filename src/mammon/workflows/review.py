@@ -15,13 +15,14 @@ and a brief posted, each transition written before its side effect (A14).
 
 Every attempt, on every path out, is recorded in the `last_review` fact (second plan
 WP-02 d): the re-poll rules read it. A re-poll (`trigger="REPOLL"`) that ends as a skip
-with the same code as the attempt before it in the session posts nothing (WP-02 e).
+with the same code as the attempt before it in the session, or repeats `BELOW_MINIMUM`
+within the same session, posts nothing (WP-02 e).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Final
 
 from mammon.domain.calendar import in_review_window, to_malaysia
@@ -85,26 +86,40 @@ class ReviewResult:
 REPOLL: Final = "REPOLL"
 
 
+def _muted_skips(deps: Deps, day: date, trigger: str) -> frozenset[str]:
+    """Skip codes muted on this re-poll: the prior attempt, plus any session BELOW_MINIMUM."""
+    if trigger != REPOLL:
+        return frozenset()
+    muted: set[str] = set()
+    previous = last_review(deps)
+    if previous is not None and previous.session == day:
+        muted.add(previous.code)
+    if any(
+        c.stage is deps.settings.stage
+        and not c.is_open
+        and c.outcome == "BELOW_MINIMUM"
+        and c.outcome_class is OutcomeClass.SKIP
+        for c in deps.repo.cycles_for_session(day)
+    ):
+        muted.add("BELOW_MINIMUM")
+    return frozenset(muted)
+
+
 async def run_review(deps: Deps, *, trigger: str = "POLL") -> ReviewResult:
     """One review attempt at the clock's current time, recorded in `last_review`."""
     now = deps.clock.now_utc()
     day = session_day(now)
-    previous = last_review(deps)
-    mute = (
-        previous.code
-        if trigger == REPOLL and previous is not None and previous.session == day
-        else None
-    )
+    muted = _muted_skips(deps, day, trigger)
     code = "UNEXPECTED_ERROR"
     try:
-        result = await _review(deps, now, mute)
+        result = await _review(deps, now, muted)
         code = result.code
         return result
     finally:
         record_review(deps, at_utc=now, session=day, code=code, trigger=trigger)
 
 
-async def _review(deps: Deps, now: datetime, mute: str | None) -> ReviewResult:
+async def _review(deps: Deps, now: datetime, muted: frozenset[str]) -> ReviewResult:
     repo = deps.repo
 
     if repo.get_fact(FACT_PAUSED) == "true":
@@ -134,7 +149,7 @@ async def _review(deps: Deps, now: datetime, mute: str | None) -> ReviewResult:
         )
     session_windows = lookup.windows
     if session_windows is None:
-        if mute != "MARKET_CLOSED":
+        if "MARKET_CLOSED" not in muted:
             await announce(deps, OutcomeClass.SKIP, "MARKET_CLOSED", None)
         return ReviewResult("MARKET_CLOSED")
     if not in_review_window(now, session_windows, approved=False):
@@ -147,7 +162,7 @@ async def _review(deps: Deps, now: datetime, mute: str | None) -> ReviewResult:
         (facts.briefs_this_session >= 3, "BRIEF_LIMIT_REACHED"),
     ):
         if flag:
-            if mute != reason:
+            if reason not in muted:
                 await announce(deps, OutcomeClass.SKIP, reason, None)
             return ReviewResult(reason)
 
@@ -185,13 +200,14 @@ async def _review(deps: Deps, now: datetime, mute: str | None) -> ReviewResult:
         now_utc=now,
         limits=deps.limits,
         facts=facts,
+        entry_mode=deps.settings.card_entry_mode,
     )
     # A wait is over once its own condition passed, whatever the plan (review M3).
     failing = {failure.reason for failure in interrogation.gates.failures}
     for reason in CLEARING_WAITS:
         if reason not in failing:
             deps.desk.resolve(f"WAIT:{reason}")
-    return await _brief_or_end(deps, cycle, snapshot, interrogation, mute)
+    return await _brief_or_end(deps, cycle, snapshot, interrogation, muted)
 
 
 async def _create_cycle(deps: Deps, now: datetime) -> CycleRecord | None:
@@ -223,7 +239,7 @@ async def _brief_or_end(
     cycle: CycleRecord,
     snapshot: AccountReviewSnapshot,
     interrogation: Interrogation,
-    mute: str | None = None,
+    muted: frozenset[str] = frozenset(),
 ) -> ReviewResult:
     repo = deps.repo
     report = interrogation.report
@@ -240,7 +256,7 @@ async def _brief_or_end(
             from_state=BotState.INTERROGATING,
             reason=reason,
             outcome=outcome,
-            quiet=outcome is OutcomeClass.SKIP and reason == mute,
+            quiet=outcome is OutcomeClass.SKIP and reason in muted,
         )
         return ReviewResult(reason, cycle_id)
 

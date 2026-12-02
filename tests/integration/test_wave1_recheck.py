@@ -17,7 +17,7 @@ import pytest
 from builders import APPROVER_ID, NOW
 from cycle_world import CycleWorld
 
-from mammon.domain.contracts import BotState
+from mammon.domain.contracts import BotState, CardEntryMode, Stage
 from mammon.ports.interactions import ButtonAction
 from mammon.workflows.context import session_facts
 from mammon.workflows.interactions import terminal_approve
@@ -118,3 +118,53 @@ async def test_the_terminal_keeps_the_brief_too(world: CycleWorld) -> None:
     answer = await terminal_approve(world.deps, cycle_id)
     assert answer.startswith("I could not re-check just now"), answer
     assert state_of(world) is BotState.AWAITING_APPROVAL
+
+
+async def test_manual_amount_card_accepts_180s_quote_but_waits_at_301s(tmp_path: Path) -> None:
+    world = CycleWorld(tmp_path, card_entry_mode=CardEntryMode.AMOUNT)
+    try:
+        world.broker.quote_age_s = 180
+        await world.poll(now_utc=NOW)
+        assert len(world.briefs()) == 1
+        assert (await approve(world, NOW + timedelta(minutes=1))).startswith("Approved")
+
+        world2 = CycleWorld(tmp_path / "over", card_entry_mode=CardEntryMode.AMOUNT)
+        try:
+            await world2.poll(now_utc=NOW)
+            world2.broker.quote_age_s = 301
+            answer = await approve(world2, NOW + timedelta(minutes=1))
+            assert answer.startswith("I could not re-check just now")
+            assert "QUOTE_STALE" in answer
+            assert state_of(world2) is BotState.AWAITING_APPROVAL
+        finally:
+            world2.close()
+    finally:
+        world.close()
+
+
+@pytest.mark.parametrize(
+    ("stage", "entry_mode"),
+    [
+        (Stage.LIVE_MANUAL, CardEntryMode.QTY),
+        (Stage.LIVE_API, CardEntryMode.AMOUNT),
+    ],
+)
+async def test_qty_and_api_still_reject_180s_quotes_as_stale(
+    tmp_path: Path, stage: Stage, entry_mode: CardEntryMode
+) -> None:
+    world = CycleWorld(tmp_path, stage, card_entry_mode=entry_mode)
+    try:
+        world.broker.quote_age_s = 180
+        await world.poll(now_utc=NOW)
+        assert world.briefs() == []
+        assert world.last is not None and world.last.code == "QUOTE_STALE"
+
+        world.broker.quote_age_s = 2
+        await world.poll(now_utc=NOW + timedelta(minutes=1))
+        assert len(world.briefs()) == 1
+        world.broker.quote_age_s = 180
+        answer = await approve(world, NOW + timedelta(minutes=2))
+        assert answer.startswith("I could not re-check just now")
+        assert "QUOTE_STALE" in answer
+    finally:
+        world.close()

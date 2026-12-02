@@ -148,6 +148,8 @@ class FakeBroker:
     _sent: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False)
     _api_orders: int = field(default=0, init=False, repr=False)
     _calendar: UsCalendar | None = field(default=None, init=False, repr=False)
+    _rehearsed_fills: set[str] = field(default_factory=set, init=False, repr=False)
+    _rehearsed_sweeps: set[str] = field(default_factory=set, init=False, repr=False)
 
     @property
     def account(self) -> AccountRef:
@@ -394,6 +396,28 @@ class FakeBroker:
         if working:
             return self._working(code, qty, ask, amount=amount_usd, remark="")
         return self._fill(code, qty, ask, amount=amount_usd, remark="")
+
+    def rehearse_fill(self, cycle_id: str, intents: Sequence[OrderIntent]) -> bool:
+        """DEV only (WP-09): fill approved manual intents once per cycle."""
+        if self.stage is not Stage.DEV:
+            raise StageError(f"rehearse_fill needs stage DEV; the stage is {self.stage.value}")
+        if not intents or cycle_id in self._rehearsed_fills:
+            return False
+        self._rehearsed_fills.add(cycle_id)
+        for intent in intents:
+            self.manual_buy(intent.code, intent.target_notional_usd)
+        return True
+
+    def rehearse_sweep(self, cycle_id: str) -> bool:
+        """DEV only (WP-09): settle a pending USD float once per cycle."""
+        if self.stage is not Stage.DEV:
+            raise StageError(f"rehearse_sweep needs stage DEV; the stage is {self.stage.value}")
+        if cycle_id in self._rehearsed_sweeps:
+            return False
+        self._rehearsed_sweeps.add(cycle_id)
+        if self.us_cash < 0:
+            self.sweep()
+        return True
 
     def _working(
         self, code: str, qty: Decimal, price: Decimal, *, amount: Decimal | None, remark: str

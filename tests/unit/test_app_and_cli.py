@@ -7,14 +7,15 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from builders import APPROVE_BY, DISCORD_VALUES, NOW, TRADE_PASSWORD_MD5, make_settings
+from builders import APPROVE_BY, APPROVER_ID, DISCORD_VALUES, NOW, TRADE_PASSWORD_MD5, make_settings
 from cycle_world import CycleWorld
 
 from mammon.__main__ import main
 from mammon.adapters.discord_bot.fake_notifier import RecordingNotifier
 from mammon.adapters.fake_broker import FakeBroker
-from mammon.app import build_app, catch_up, guarded, schedule
+from mammon.app import build_app, catch_up, guarded, minute, rehearse_step, run, schedule
 from mammon.domain.contracts import BotState, Stage
+from mammon.ports.interactions import ButtonAction
 from mammon.ports.notifier import NoticeKind
 from mammon.workflows.context import Deps
 from mammon.workflows.interactions import terminal_approve
@@ -338,3 +339,59 @@ async def test_app_run_respects_discord_ready_wait_s_timeout(
     assert not bot.ready.is_set()
     assert bot.wait_calls >= 2
     assert bot.is_closed()
+
+
+# --- WP-09 DEV rehearsal mode ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stage", [Stage.SHADOW, Stage.LIVE_MANUAL])
+async def test_rehearse_mode_refuses_non_dev_stages(
+    in_folder: Path, capsys: pytest.CaptureFixture[str], stage: Stage
+) -> None:
+    env_file(in_folder, stage)
+    assert main(["run", "--rehearse"]) == 2
+    assert "--rehearse is only allowed at stage DEV" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="DEV"):
+        await run(make_settings(stage, db_path=in_folder / "data" / "m.sqlite3"), rehearse=True)
+    world = CycleWorld(in_folder / f"w_{stage.value}", stage)
+    try:
+        with pytest.raises(ValueError, match="DEV"):
+            schedule(world.deps, rehearse=True)
+        with pytest.raises(ValueError, match="DEV"):
+            await rehearse_step(world.deps, FakeBroker())
+    finally:
+        world.close()
+
+
+async def test_rehearse_step_auto_fills_and_sweeps_full_dev_cycle(tmp_path: Path) -> None:
+    world = CycleWorld(tmp_path, Stage.DEV, **DISCORD_VALUES)
+    try:
+        scheduler = schedule(world.deps, rehearse=True)
+        assert {job.id for job in scheduler.get_jobs()} == {"daily_poll", "settlement", "tick"}
+
+        await world.poll(now_utc=NOW)
+        assert (
+            await world.press(ButtonAction.APPROVE, user_id=APPROVER_ID, at_utc=NOW)
+        ).startswith("Approved")
+        cycle_id = world.briefs()[0].report.cycle_id
+
+        world.clock.now = NOW + timedelta(seconds=59)
+        assert await rehearse_step(world.deps, world.broker) == ""
+
+        world.clock.now = NOW + timedelta(minutes=1)
+        assert await rehearse_step(world.deps, world.broker) == "rehearse FILLED"
+
+        world.clock.now = NOW + timedelta(minutes=1, seconds=5)
+        await minute(world.deps)
+        cycle = world.repo.get_cycle(cycle_id)
+        assert cycle is not None and cycle.state is BotState.AWAITING_T1_FX_SWEEP
+
+        world.clock.now = NOW + timedelta(minutes=2)
+        assert await rehearse_step(world.deps, world.broker) == ""
+
+        world.clock.now = NOW + timedelta(minutes=2, seconds=10)
+        assert await rehearse_step(world.deps, world.broker) == "rehearse SWEEP CLEAN"
+        assert world.repo.open_cycle() is None
+        assert any("is reconciled." in n.title for n in world.notifier.notices())
+    finally:
+        world.close()

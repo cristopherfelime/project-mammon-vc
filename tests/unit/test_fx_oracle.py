@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -9,7 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
-from mammon.adapters.fx_oracle import BNM_USD_URL, BnmFxOracle, parse_bnm
+from mammon.adapters.fx_oracle import BNM_USD_URL, REQUEST_TIMEOUT_S, BnmFxOracle, parse_bnm
 from mammon.ports.fx import FxRatePort
 
 D = Decimal
@@ -118,3 +119,80 @@ def test_a_rate_is_kept_for_fifteen_minutes() -> None:
     clock[0] = NOW + timedelta(minutes=16)
     fx.reference_usdmyr()
     assert len(server.requests) == 2
+
+
+def test_transient_transport_error_retries_once_and_succeeds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls = 0
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadTimeout("timed out", request=request)
+        return httpx.Response(200, json=payload())
+
+    fx = BnmFxOracle(client=httpx.Client(transport=httpx.MockTransport(flaky)), now_utc=lambda: NOW)
+    with caplog.at_level(logging.WARNING, logger="mammon.fx_oracle"):
+        rate = fx.reference_usdmyr()
+    assert rate is not None and rate.usdmyr == D("4.0805")
+    assert calls == 2
+    assert caplog.records == []
+
+
+def test_persistent_transport_error_logs_warning_after_retry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server = Server(fail=True)
+    with caplog.at_level(logging.WARNING, logger="mammon.fx_oracle"):
+        assert oracle(server).reference_usdmyr() is None
+    assert len(server.requests) == 2
+    assert any("ConnectError" in record.getMessage() for record in caplog.records)
+
+
+def test_http_status_error_does_not_retry_and_logs_status(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server = Server(status=503)
+    with caplog.at_level(logging.WARNING, logger="mammon.fx_oracle"):
+        assert oracle(server).reference_usdmyr() is None
+    assert len(server.requests) == 1
+    assert any(
+        "HTTPStatusError" in record.getMessage() and "503" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_uninjected_oracle_uses_fresh_client_per_fetch_and_closes_safely(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[dict[str, Any]] = []
+    exited = 0
+    clock = [NOW]
+
+    class FakeClient:
+        def __init__(self, *, timeout: float) -> None:
+            created.append({"timeout": timeout})
+
+        def __enter__(self) -> FakeClient:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            nonlocal exited
+            exited += 1
+
+        def get(
+            self, url: str, *, params: dict[str, str], headers: dict[str, str]
+        ) -> httpx.Response:
+            req = httpx.Request("GET", url, params=params, headers=headers)
+            return httpx.Response(200, json=payload(), request=req)
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    fx = BnmFxOracle(now_utc=lambda: clock[0])
+    assert fx.reference_usdmyr() is not None
+    clock[0] = NOW + timedelta(minutes=16)
+    assert fx.reference_usdmyr() is not None
+    assert created == [{"timeout": REQUEST_TIMEOUT_S}, {"timeout": REQUEST_TIMEOUT_S}]
+    assert exited == 2
+    fx.close()  # safe no-op when no persistent client was injected
