@@ -14,6 +14,7 @@ returns None, because a missing cross-check is a normal case that G10 handles.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -25,13 +26,16 @@ from mammon.domain.cash import fx_in_band
 from mammon.domain.money import NotANumber, to_decimal
 from mammon.ports.fx import ReferenceRate
 
+log = logging.getLogger("mammon.fx_oracle")
+
 BNM_USD_URL: Final = "https://api.bnm.gov.my/public/exchange-rate/USD"
 BNM_PARAMS: Final[Mapping[str, str]] = {"session": "1700", "quote": "rm"}
 BNM_HEADERS: Final[Mapping[str, str]] = {
     "Accept": "application/vnd.BNM.API.v1+json",
     "User-Agent": "mammon-fx/1",
 }
-REQUEST_TIMEOUT_S: Final = 10.0
+REQUEST_TIMEOUT_S: Final = 15.0
+MAX_ATTEMPTS: Final = 2
 CACHE_FOR: Final = timedelta(minutes=15)
 # A published rate older than this is treated as no rate: Malaysian holidays leave gaps of
 # a few days, never this long.
@@ -98,26 +102,55 @@ class BnmFxOracle:
         client: httpx.Client | None = None,
         now_utc: Callable[[], datetime] = _system_now,
     ) -> None:
-        self._client = client or httpx.Client(timeout=REQUEST_TIMEOUT_S)
+        self._client = client
         self._now = now_utc
         self._cached: ReferenceRate | None = None
+
+    def _get(self) -> httpx.Response:
+        if self._client is not None:
+            return self._client.get(BNM_USD_URL, params=dict(BNM_PARAMS), headers=dict(BNM_HEADERS))
+        # Fresh short-lived client per fetch avoids stale sockets/cookies across 24h gaps.
+        with httpx.Client(timeout=REQUEST_TIMEOUT_S) as client:
+            return client.get(BNM_USD_URL, params=dict(BNM_PARAMS), headers=dict(BNM_HEADERS))
 
     def reference_usdmyr(self) -> ReferenceRate | None:
         now = self._now()
         cached = self._cached
         if cached is not None and now - cached.fetched_at_utc < CACHE_FOR:
             return cached
-        try:
-            response = self._client.get(
-                BNM_USD_URL, params=dict(BNM_PARAMS), headers=dict(BNM_HEADERS)
-            )
-            response.raise_for_status()
-            found = parse_bnm(response.json(), now)
-        except Exception:  # network, HTTP status, JSON: all mean "no cross-check today"
+        payload: object = None
+        for attempt in range(MAX_ATTEMPTS):
+            try:
+                response = self._get()
+                response.raise_for_status()
+                payload = response.json()
+                break
+            except httpx.TransportError as error:
+                if attempt + 1 < MAX_ATTEMPTS:
+                    continue
+                log.warning(
+                    "BNM FX fetch failed after %d attempts (%s)",
+                    MAX_ATTEMPTS,
+                    type(error).__name__,
+                )
+                return None
+            except httpx.HTTPStatusError as error:
+                log.warning(
+                    "BNM FX fetch failed (%s, HTTP %d)",
+                    type(error).__name__,
+                    error.response.status_code,
+                )
+                return None
+            except Exception as error:  # JSON/decoding error: still "no cross-check today"
+                log.warning("BNM FX fetch failed (%s)", type(error).__name__)
+                return None
+        found = parse_bnm(payload, now)
+        if found is None:
+            log.warning("BNM FX response contained no usable USD/MYR rate")
             return None
-        if found is not None:
-            self._cached = found
+        self._cached = found
         return found
 
     def close(self) -> None:
-        self._client.close()
+        if self._client is not None:
+            self._client.close()

@@ -40,6 +40,7 @@ from mammon.domain.contracts import (
     TRADE_UNIVERSE,
     AccountReviewSnapshot,
     AllowedTradeTicker,
+    CardEntryMode,
     ExecChannel,
     InterrogationReport,
     OutcomeClass,
@@ -52,6 +53,7 @@ from mammon.domain.optimizer import Allocation, min_leg_usd, optimize
 LIVE_MARKET_STATE: Final = "AFTERNOON"  # the broker's word for US regular hours (plan 6.8)
 MAX_CLOCK_SKEW: Final = Decimal(60)  # seconds (G3)
 MAX_QUOTE_AGE: Final = timedelta(seconds=60)  # G8
+MAX_QUOTE_AGE_MANUAL_AMOUNT: Final = timedelta(seconds=300)  # G8 (WP-11)
 MAX_SPREAD_BPS: Final[dict[AllowedTradeTicker, Decimal]] = {
     "US.IVV": Decimal(15),
     "US.CIBR": Decimal(60),
@@ -147,6 +149,15 @@ class GateResults:
         return {field: self.passed(gate) for gate, field in GATE_FIELDS}
 
 
+def quote_age_limit(
+    channel: ExecChannel, entry_mode: CardEntryMode = CardEntryMode.QTY
+) -> timedelta:
+    """G8 quote-age limit: 300 s strictly for manual amount cards (WP-11), 60 s otherwise."""
+    if channel is ExecChannel.MANUAL_CARD and entry_mode is CardEntryMode.AMOUNT:
+        return MAX_QUOTE_AGE_MANUAL_AMOUNT
+    return MAX_QUOTE_AGE
+
+
 def evaluate_gates(
     snapshot: AccountReviewSnapshot,
     legs: Sequence[ProposedOrderLeg],
@@ -156,6 +167,7 @@ def evaluate_gates(
     limits: GateLimits,
     facts: CycleFacts,
     require_buffer: bool = True,
+    max_quote_age: timedelta = MAX_QUOTE_AGE,
 ) -> GateResults:
     """Run G1 to G10 on a snapshot and a set of legs (plan 6.7).
 
@@ -166,6 +178,8 @@ def evaluate_gates(
     the exchange rate since then, so it is not demanded a second time. Zero leverage
     (legs plus fees within the gross cash) and the reserve of G9 hold either way.
     """
+    if not timedelta(0) < max_quote_age <= MAX_QUOTE_AGE_MANUAL_AMOUNT:
+        raise ValueError("max_quote_age must be positive and at most 300 seconds")
     failures: list[GateFailure] = []
 
     def fail(gate: str, reason: str, outcome: OutcomeClass) -> None:
@@ -240,7 +254,7 @@ def evaluate_gates(
         fail("G7", "ABORTED_THIS_SESSION", OutcomeClass.SKIP)
 
     # G8 quote sanity, for all three ETFs: their asks price the whole portfolio.
-    reason = _quote_problem(snapshot, now_utc)
+    reason = _quote_problem(snapshot, now_utc, max_quote_age)
     if reason is not None:
         fail("G8", reason, OutcomeClass.WAIT)
 
@@ -260,7 +274,11 @@ def evaluate_gates(
     return GateResults(tuple(failures))
 
 
-def _quote_problem(snapshot: AccountReviewSnapshot, now_utc: datetime) -> str | None:
+def _quote_problem(
+    snapshot: AccountReviewSnapshot,
+    now_utc: datetime,
+    max_quote_age: timedelta = MAX_QUOTE_AGE,
+) -> str | None:
     for p in snapshot.positions:
         if p.bid_price <= 0:
             return "QUOTE_NO_BID"
@@ -268,7 +286,7 @@ def _quote_problem(snapshot: AccountReviewSnapshot, now_utc: datetime) -> str | 
             return "QUOTE_CROSSED"
         if p.spread_bps > MAX_SPREAD_BPS[p.code]:
             return "QUOTE_SPREAD_TOO_WIDE"
-        if abs(now_utc - p.quoted_at_utc) > MAX_QUOTE_AGE:
+        if abs(now_utc - p.quoted_at_utc) > max_quote_age:
             return "QUOTE_STALE"
         if p.prev_close_price <= 0:
             return "QUOTE_NO_PREVIOUS_CLOSE"
@@ -305,6 +323,7 @@ def build_report(
     limits: GateLimits,
     facts: CycleFacts,
     model: FeeModel = FEE_MODEL_V1,
+    entry_mode: CardEntryMode = CardEntryMode.QTY,
 ) -> Interrogation:
     """Plan the legs for a snapshot, run the gates, and assemble the report.
 
@@ -352,6 +371,7 @@ def build_report(
         now_utc=now_utc,
         limits=limits,
         facts=facts,
+        max_quote_age=quote_age_limit(channel, entry_mode),
     )
     passed = gates.all_passed
     actionable = passed and bool(legs)

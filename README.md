@@ -36,7 +36,7 @@ Run each as `uv run python -m mammon <command>`.
 | Command | What it does |
 |---|---|
 | `doctor` | Read-only check. Prints the stage, the ledger path, whether the Discord settings are complete, and OpenD's health. Exit code 0 when the broker is usable, 1 when not. |
-| `run` | Runs the bot until you stop it with Ctrl-C. Only one instance can run (lock file `data/mammon.lock`). On start it logs in to Discord, recovers any open cycle, catches up on a missed poll, then follows its schedule. |
+| `run [--rehearse]` | Runs the bot until you stop it with Ctrl-C. Only one instance can run (lock file `data/mammon.lock`). On start it logs in to Discord, recovers any open cycle, catches up on a missed poll, then follows its schedule. `--rehearse` is DEV-only (WP-09): auto-fills approved legs 1 minute after the order card and runs the simulated sweep 1 minute after fills. |
 | `status` | The open cycle and its next deadline, any pause or halt, the last review attempt and the last broker read, from the ledger. Works while the bot is stopped. |
 | `cycle <id>` | One cycle in detail. |
 | `approve <id>` | Approve a brief from the terminal when Discord is down. It shows the legs and asks you to type the cycle id again. It refuses while `run` is active (exit code 3): approve in Discord instead, or stop the bot first. |

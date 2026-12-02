@@ -13,18 +13,22 @@ from mammon.domain.calendar import SessionWindows, UsCalendar, windows
 from mammon.domain.contracts import (
     TRADE_UNIVERSE,
     AccountReviewSnapshot,
+    CardEntryMode,
     ExecChannel,
     OutcomeClass,
     intents_from_report,
     verify_plan_within_cash,
 )
 from mammon.domain.gates import (
+    MAX_QUOTE_AGE,
+    MAX_QUOTE_AGE_MANUAL_AMOUNT,
     CycleFacts,
     GateLimits,
     GateResults,
     build_report,
     evaluate_gates,
     interest_entry_halts,
+    quote_age_limit,
 )
 
 D = Decimal
@@ -56,6 +60,7 @@ def gates(
         now_utc=facts.pop("now", NOW),
         limits=facts.pop("limits", LIMITS),
         require_buffer=facts.pop("require_buffer", True),
+        max_quote_age=facts.pop("max_quote_age", MAX_QUOTE_AGE),
         facts=CycleFacts(**facts),
     )
 
@@ -329,6 +334,80 @@ def test_g8_the_wider_spread_limit_of_cibr_and_arty(session_windows: SessionWind
     base = (make_position("US.IVV"), make_position("US.ARTY"))
     assert gates(session_windows, make_snapshot(positions=(base[0], ok, base[1]))).all_passed
     assert not gates(session_windows, make_snapshot(positions=(base[0], wide, base[1]))).all_passed
+
+
+@pytest.mark.parametrize(
+    ("channel", "entry_mode", "expected"),
+    [
+        (ExecChannel.MANUAL_CARD, CardEntryMode.AMOUNT, MAX_QUOTE_AGE_MANUAL_AMOUNT),
+        (ExecChannel.MANUAL_CARD, CardEntryMode.QTY, MAX_QUOTE_AGE),
+        (ExecChannel.API, CardEntryMode.AMOUNT, MAX_QUOTE_AGE),
+        (ExecChannel.API, CardEntryMode.QTY, MAX_QUOTE_AGE),
+    ],
+)
+def test_quote_age_limit_allows_300s_only_for_manual_amount_cards(
+    channel: ExecChannel, entry_mode: CardEntryMode, expected: timedelta
+) -> None:
+    assert quote_age_limit(channel, entry_mode) == expected
+
+
+def test_g8_300s_limit_and_bounds_on_evaluate_gates(session_windows: SessionWindows) -> None:
+    snap_300 = snapshot_with_positions(quoted_at_utc=NOW - timedelta(seconds=300))
+    snap_301 = snapshot_with_positions(quoted_at_utc=NOW - timedelta(seconds=301))
+    assert gates(session_windows, snap_300, max_quote_age=MAX_QUOTE_AGE_MANUAL_AMOUNT).all_passed
+    assert single_failure(
+        gates(session_windows, snap_301, max_quote_age=MAX_QUOTE_AGE_MANUAL_AMOUNT)
+    ) == ("G8", "QUOTE_STALE", OutcomeClass.WAIT)
+    for bad in (timedelta(0), timedelta(seconds=-1), timedelta(seconds=301)):
+        with pytest.raises(ValueError):
+            gates(session_windows, max_quote_age=bad)
+
+
+def test_build_report_scopes_300s_quote_age_to_manual_amount(
+    session_windows: SessionWindows,
+) -> None:
+    stale_180 = snapshot_with_positions(quoted_at_utc=NOW - timedelta(seconds=180))
+    stale_301 = snapshot_with_positions(quoted_at_utc=NOW - timedelta(seconds=301))
+
+    ok = build_report(
+        stale_180,
+        channel=ExecChannel.MANUAL_CARD,
+        session_windows=session_windows,
+        now_utc=NOW,
+        limits=LIMITS,
+        facts=CycleFacts(),
+        entry_mode=CardEntryMode.AMOUNT,
+    )
+    assert ok.report.is_actionable
+
+    for channel, entry_mode in (
+        (ExecChannel.MANUAL_CARD, CardEntryMode.QTY),
+        (ExecChannel.API, CardEntryMode.AMOUNT),
+        (ExecChannel.API, CardEntryMode.QTY),
+    ):
+        failed = build_report(
+            stale_180,
+            channel=channel,
+            session_windows=session_windows,
+            now_utc=NOW,
+            limits=LIMITS,
+            facts=CycleFacts(),
+            entry_mode=entry_mode,
+        )
+        assert not failed.report.is_actionable
+        assert failed.report.halt_reason == "QUOTE_STALE"
+
+    too_old = build_report(
+        stale_301,
+        channel=ExecChannel.MANUAL_CARD,
+        session_windows=session_windows,
+        now_utc=NOW,
+        limits=LIMITS,
+        facts=CycleFacts(),
+        entry_mode=CardEntryMode.AMOUNT,
+    )
+    assert not too_old.report.is_actionable
+    assert too_old.report.halt_reason == "QUOTE_STALE"
 
 
 def test_g9_too_little_left_for_fees_and_reserve_is_a_halt(session_windows: SessionWindows) -> None:

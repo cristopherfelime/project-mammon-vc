@@ -45,7 +45,12 @@ def _minutes(text: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mammon", description="Mammon, the buy-only DCA bot")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("run", help="run the bot until stopped")
+    run_cmd = commands.add_parser("run", help="run the bot until stopped")
+    run_cmd.add_argument(
+        "--rehearse",
+        action="store_true",
+        help="DEV only: auto-fill approved legs after 1 min and sweep 1 min later",
+    )
     commands.add_parser("doctor", help="check settings, ledger, Discord settings and OpenD")
     commands.add_parser("status", help="the open cycle, from the ledger")
     cycle = commands.add_parser("cycle", help="one cycle in detail")
@@ -167,7 +172,14 @@ def main(argv: Sequence[str] | None = None, *, ask: Callable[[str], str] = input
     if command == "run":
         from mammon import __version__
         from mammon.app import ledger_path, run
+        from mammon.domain.contracts import Stage
 
+        if args.rehearse and settings.stage is not Stage.DEV:
+            print(
+                f"--rehearse is only allowed at stage DEV; the stage is {settings.stage.value}.",
+                file=sys.stderr,
+            )
+            return 2
         add_file_logging(ledger_path(settings).parent / "logs")
         logging.getLogger("mammon").info(
             "Mammon %s starting: stage %s, ledger %s",
@@ -175,8 +187,13 @@ def main(argv: Sequence[str] | None = None, *, ask: Callable[[str], str] = input
             settings.stage.value,
             ledger_path(settings),
         )
+        if args.rehearse:
+            logging.getLogger("mammon").info(
+                "DEV rehearsal mode active: approved legs auto-fill after 1 min "
+                "and sweep 1 min after fills"
+            )
         try:
-            return asyncio.run(run(settings))
+            return asyncio.run(run(settings, rehearse=args.rehearse))
         except KeyboardInterrupt:  # Ctrl-C, or systemd's stop (KillSignal=SIGINT)
             logging.getLogger("mammon").info("Mammon stopped")
             return 0

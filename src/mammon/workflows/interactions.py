@@ -36,7 +36,7 @@ from mammon.domain.contracts import (
     Stage,
     intents_from_report,
 )
-from mammon.domain.gates import GateFailure, build_report, evaluate_gates
+from mammon.domain.gates import GateFailure, build_report, evaluate_gates, quote_age_limit
 from mammon.domain.optimizer import min_leg_usd
 from mammon.ports.errors import PortError
 from mammon.ports.interactions import (
@@ -403,6 +403,7 @@ async def recheck(
         now_utc=now,
         limits=deps.limits,
         facts=facts,
+        entry_mode=deps.settings.card_entry_mode,
     )
     fresh = interrogation.report
     if not fresh.is_actionable:
@@ -440,6 +441,7 @@ async def recheck(
         limits=deps.limits,
         facts=facts,
         require_buffer=fixed_quantity,
+        max_quote_age=quote_age_limit(cycle.exec_channel, deps.settings.card_entry_mode),
     )
     if not approved.all_passed:
         first = approved.failures[0]

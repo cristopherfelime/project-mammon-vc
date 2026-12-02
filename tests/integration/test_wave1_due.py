@@ -32,7 +32,7 @@ from mammon.workflows.due import (
     settlement_due,
 )
 from mammon.workflows.recovery import recover
-from mammon.workflows.review import ReviewResult
+from mammon.workflows.review import ReviewResult, run_review
 from mammon.workflows.t1_reconcile import FACT_INTEREST_READ
 from mammon.workflows.timers import tick
 
@@ -414,3 +414,47 @@ async def test_run_due_is_quiet_when_nothing_is_due(world: CycleWorld) -> None:
     world.repo.set_fact(FACT_INTEREST_READ, "2026-12-03", NOW)
     world.clock.now = datetime(2026, 12, 4, 3, 0, tzinfo=UTC)  # Friday 11:00 Malaysia
     assert await run_due(world.deps) == ""
+
+
+async def test_below_minimum_stays_quiet_on_repoll_after_a_wait_flap(world: CycleWorld) -> None:
+    world.broker.my_cash = D("30.00")
+    world.clock.now = POLL
+    await poll(world.deps)
+    assert len(logs(world, "BELOW_MINIMUM")) == 1
+
+    # A mid-session quote wait fires #alerts, then the next re-poll returns BELOW_MINIMUM quietly.
+    world.broker.quote_age_s = 600
+    await at(world, POLL + timedelta(minutes=15))
+    world.broker.quote_age_s = 2
+    await at(world, POLL + timedelta(minutes=30))
+    assert len(logs(world, "BELOW_MINIMUM")) == 1
+    assert [n.key for n in world.notifier.notices() if n.kind is NoticeKind.WAIT] == [
+        "WAIT:QUOTE_STALE"
+    ]
+
+    # A manual /mammon review still logs BELOW_MINIMUM, and a deposit still gets a brief.
+    world.clock.now = POLL + timedelta(minutes=35)
+    manual = await run_review(world.deps, trigger="COMMAND")
+    assert manual.code == "BELOW_MINIMUM"
+    assert len(logs(world, "BELOW_MINIMUM")) == 2
+    world.broker.my_cash = D("440.77")
+    await at(world, POLL + timedelta(minutes=50))
+    assert len(world.briefs()) == 1
+
+
+async def test_below_minimum_logs_once_when_first_poll_was_a_wait(world: CycleWorld) -> None:
+    world.broker.my_cash = D("30.00")
+    world.broker.quote_age_s = 600
+    world.clock.now = POLL
+    await poll(world.deps)
+    assert len(logs(world, "BELOW_MINIMUM")) == 0
+
+    world.broker.quote_age_s = 2
+    await at(world, POLL + timedelta(minutes=15))
+    assert len(logs(world, "BELOW_MINIMUM")) == 1
+
+    world.broker.quote_age_s = 600
+    await at(world, POLL + timedelta(minutes=30))
+    world.broker.quote_age_s = 2
+    await at(world, POLL + timedelta(minutes=45))
+    assert len(logs(world, "BELOW_MINIMUM")) == 1
