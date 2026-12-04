@@ -14,7 +14,10 @@ returns None, because a missing cross-check is a normal case that G10 handles.
 
 from __future__ import annotations
 
+import json
 import logging
+import shutil
+import subprocess
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -35,6 +38,7 @@ BNM_HEADERS: Final[Mapping[str, str]] = {
     "User-Agent": "mammon-fx/1",
 }
 REQUEST_TIMEOUT_S: Final = 15.0
+CURL_TIMEOUT_PAD_S: Final = 2.0
 MAX_ATTEMPTS: Final = 2
 CACHE_FOR: Final = timedelta(minutes=15)
 # A published rate older than this is treated as no rate: Malaysian holidays leave gaps of
@@ -44,6 +48,52 @@ MAX_RATE_AGE: Final = timedelta(days=10)
 
 def _system_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _curl_bnm_json() -> object:
+    """Fetch BNM's JSON via system `curl --http2` (read-only fallback on Cloudflare 403)."""
+    curl_path = shutil.which("curl")
+    if curl_path is None:
+        log.warning("BNM FX curl fallback unavailable (curl not found)")
+        return None
+    url = str(httpx.URL(BNM_USD_URL, params=BNM_PARAMS))
+    cmd = [
+        curl_path,
+        "--http2",
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--max-time",
+        str(int(REQUEST_TIMEOUT_S)),
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+    ]
+    for name, value in BNM_HEADERS.items():
+        cmd.extend(["-H", f"{name}: {value}"])
+    cmd.append(url)
+    try:
+        result = subprocess.run(
+            cmd,
+            shell=False,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=REQUEST_TIMEOUT_S + CURL_TIMEOUT_PAD_S,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        log.warning("BNM FX curl fallback failed (%s)", type(error).__name__)
+        return None
+    if result.returncode != 0:
+        log.warning("BNM FX curl fallback failed (exit %d)", result.returncode)
+        return None
+    try:
+        loaded: object = json.loads(result.stdout)
+    except (TypeError, ValueError) as error:
+        log.warning("BNM FX curl fallback failed (%s)", type(error).__name__)
+        return None
+    return loaded
 
 
 def _optional(value: object) -> Decimal | None:
@@ -101,16 +151,25 @@ class BnmFxOracle:
         *,
         client: httpx.Client | None = None,
         now_utc: Callable[[], datetime] = _system_now,
+        fallback_fetch: Callable[[], object] | None = None,
     ) -> None:
         self._client = client
         self._now = now_utc
+        self._fallback_fetch = fallback_fetch
         self._cached: ReferenceRate | None = None
+
+    def _fallback(self) -> Callable[[], object] | None:
+        if self._fallback_fetch is not None:
+            return self._fallback_fetch
+        if self._client is None:
+            return _curl_bnm_json
+        return None
 
     def _get(self) -> httpx.Response:
         if self._client is not None:
             return self._client.get(BNM_USD_URL, params=dict(BNM_PARAMS), headers=dict(BNM_HEADERS))
-        # Fresh short-lived client per fetch avoids stale sockets/cookies across 24h gaps.
-        with httpx.Client(timeout=REQUEST_TIMEOUT_S) as client:
+        # Fresh HTTP/2 client per fetch avoids stale keep-alive sockets and Cloudflare challenges.
+        with httpx.Client(http2=True, timeout=REQUEST_TIMEOUT_S) as client:
             return client.get(BNM_USD_URL, params=dict(BNM_PARAMS), headers=dict(BNM_HEADERS))
 
     def reference_usdmyr(self) -> ReferenceRate | None:
@@ -119,6 +178,7 @@ class BnmFxOracle:
         if cached is not None and now - cached.fetched_at_utc < CACHE_FOR:
             return cached
         payload: object = None
+        used_fallback = False
         for attempt in range(MAX_ATTEMPTS):
             try:
                 response = self._get()
@@ -135,12 +195,34 @@ class BnmFxOracle:
                 )
                 return None
             except httpx.HTTPStatusError as error:
-                log.warning(
-                    "BNM FX fetch failed (%s, HTTP %d)",
-                    type(error).__name__,
-                    error.response.status_code,
-                )
-                return None
+                status = error.response.status_code
+                if status != 403:
+                    log.warning("BNM FX fetch failed (%s, HTTP %d)", type(error).__name__, status)
+                    return None
+                mitigated = error.response.headers.get("cf-mitigated")
+                if mitigated:
+                    safe_mitigated = " ".join(mitigated.split())[:64]
+                    log.warning(
+                        "BNM FX fetch failed (%s, HTTP 403, cf-mitigated=%s)",
+                        type(error).__name__,
+                        safe_mitigated,
+                    )
+                else:
+                    log.warning("BNM FX fetch failed (%s, HTTP 403)", type(error).__name__)
+                fallback = self._fallback()
+                if fallback is None:
+                    return None
+                try:
+                    payload = fallback()
+                except Exception as fb_error:
+                    log.warning("BNM FX fallback failed (%s)", type(fb_error).__name__)
+                    return None
+                if payload is None:
+                    if self._fallback_fetch is not None:
+                        log.warning("BNM FX fallback returned no payload")
+                    return None
+                used_fallback = True
+                break
             except Exception as error:  # JSON/decoding error: still "no cross-check today"
                 log.warning("BNM FX fetch failed (%s)", type(error).__name__)
                 return None
@@ -148,6 +230,8 @@ class BnmFxOracle:
         if found is None:
             log.warning("BNM FX response contained no usable USD/MYR rate")
             return None
+        if used_fallback:
+            log.info("BNM FX fallback succeeded (rate_date=%s)", found.rate_date)
         self._cached = found
         return found
 
